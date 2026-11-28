@@ -1,15 +1,75 @@
 //! `Scrubber`: the single entry point that format modules talk to.
 //! It owns the detectors and the `Vault`, so callers don't have to carry
 //! slices of detectors around.
+//!
+//! It also supports the app's preview workflow:
+//! - an *ignore list by value*: one un-tick hides a false positive everywhere;
+//! - `preview` / `commit` jobs that run the SAME pipeline (any format) and
+//!   report every distinct value found. `preview` then rolls the vault back,
+//!   so preview and final output are numbered identically by construction.
 
-use crate::detector::{Detector, Finding};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+use crate::detector::{Category, Detector, Finding};
 use crate::detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 use crate::error::Result;
-use crate::vault::Vault;
+use crate::vault::{Secret, Vault, resolve_overlaps};
+
+/// One distinct sensitive value seen during a job.
+pub struct ValueReport {
+    /// The original value, shown to the user so they can decide. Zeroized on drop.
+    pub original: Zeroizing<String>,
+    pub category: Category,
+    /// `None` if the value is on the ignore list (left in clear).
+    pub placeholder: Option<String>,
+    /// How many times it occurred.
+    pub count: usize,
+}
+
+/// Hand-written: `{:?}` must never print the original value.
+impl fmt::Debug for ValueReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValueReport")
+            .field("category", &self.category)
+            .field("placeholder", &self.placeholder)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Collects `ValueReport`s in order of first appearance.
+#[derive(Default)]
+struct Recorder {
+    index: HashMap<Secret, usize>,
+    values: Vec<ValueReport>,
+}
+
+impl Recorder {
+    fn record(&mut self, original: &str, category: Category, placeholder: Option<&str>) {
+        if let Some(&i) = self.index.get(original) {
+            self.values[i].count += 1;
+            return;
+        }
+        self.index.insert(Secret::new(original), self.values.len());
+        self.values.push(ValueReport {
+            original: Zeroizing::new(original.to_owned()),
+            category,
+            placeholder: placeholder.map(str::to_owned),
+            count: 1,
+        });
+    }
+}
 
 pub struct Scrubber {
     detectors: Vec<Box<dyn Detector>>,
     vault: Vault,
+    /// Values the user chose to leave in clear. Set only during a job.
+    ignored: HashSet<Secret>,
+    /// Active only inside `preview` / `commit`.
+    recorder: Option<Recorder>,
 }
 
 impl Scrubber {
@@ -17,6 +77,8 @@ impl Scrubber {
         Self {
             detectors,
             vault: Vault::new(),
+            ignored: HashSet::new(),
+            recorder: None,
         }
     }
 
@@ -30,7 +92,6 @@ impl Scrubber {
     }
 
     /// Raw findings from every detector (overlaps included).
-    /// Useful for previews; `scrub` resolves overlaps itself.
     pub fn detect(&self, text: &str) -> Vec<Finding> {
         self.detectors.iter().flat_map(|d| d.detect(text)).collect()
     }
@@ -39,13 +100,82 @@ impl Scrubber {
     /// across calls because the same `Vault` is reused.
     pub fn scrub(&mut self, text: &str) -> Result<String> {
         let findings = self.detect(text);
-        self.vault.scrub(text, &findings)
+        self.scrub_findings(text, &findings)
     }
 
-    /// Replace exactly the given findings (e.g. after the user un-flagged
-    /// some false positives in the app, or with extra format-aware findings).
+    /// Replace the given findings, except values on the ignore list.
+    /// Every format goes through here: the single choke point where the
+    /// ignore list and the job report are applied.
     pub fn scrub_findings(&mut self, text: &str, findings: &[Finding]) -> Result<String> {
-        self.vault.scrub(text, findings)
+        let resolved = resolve_overlaps(findings);
+        let mut kept = Vec::with_capacity(resolved.len());
+        let mut seen = Vec::with_capacity(resolved.len());
+        for finding in resolved {
+            let original = finding.text(text)?;
+            let ignored = self.ignored.contains(original);
+            seen.push((original, finding.category, ignored));
+            if !ignored {
+                kept.push(finding);
+            }
+        }
+        let out = self.vault.scrub(text, &kept)?;
+        // Disjoint field borrows: `recorder` mutably, `vault` immutably.
+        if let Some(recorder) = self.recorder.as_mut() {
+            for (original, category, ignored) in seen {
+                let placeholder = if ignored {
+                    None
+                } else {
+                    self.vault.placeholder_of(original)
+                };
+                recorder.record(original, category, placeholder);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run `job` (any formatter) and report the values found, then undo every
+    /// vault entry it added. The real vault is the same before and after.
+    ///
+    /// `ignored`: values to leave in clear, for THIS job only.
+    pub fn preview<T>(
+        &mut self,
+        ignored: &[impl AsRef<str>],
+        job: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Vec<ValueReport>)> {
+        self.run_job(ignored, job, true)
+    }
+
+    /// Like `preview`, but keeps the new vault entries. Atomic: if `job`
+    /// fails midway, the entries it added are rolled back.
+    pub fn commit<T>(
+        &mut self,
+        ignored: &[impl AsRef<str>],
+        job: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Vec<ValueReport>)> {
+        self.run_job(ignored, job, false)
+    }
+
+    /// Job-scoped state (ignore list, recorder) is set up here and torn down
+    /// unconditionally: `job`'s result is captured, never propagated with `?`
+    /// before cleanup, so nothing leaks from one job into the next.
+    fn run_job<T>(
+        &mut self,
+        ignored: &[impl AsRef<str>],
+        job: impl FnOnce(&mut Self) -> Result<T>,
+        rollback: bool,
+    ) -> Result<(T, Vec<ValueReport>)> {
+        let checkpoint = self.vault.checkpoint();
+        self.ignored = ignored.iter().map(|v| Secret::new(v.as_ref())).collect();
+        self.recorder = Some(Recorder::default());
+
+        let result = job(self);
+
+        let report = self.recorder.take().map(|r| r.values).unwrap_or_default();
+        self.ignored.clear(); // dropping each `Secret` zeroes it
+        if rollback || result.is_err() {
+            self.vault.rollback(checkpoint);
+        }
+        result.map(|value| (value, report))
     }
 
     pub fn vault(&self) -> &Vault {
@@ -61,13 +191,141 @@ impl Scrubber {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VeilError;
+    use crate::formats::{Format, scrub_stream};
+    use std::io::Cursor;
+
+    const NONE: &[&str] = &[];
+
+    fn scrubber() -> Scrubber {
+        Scrubber::with_default_detectors().unwrap()
+    }
+
+    /// The app's job: scrub `text` with a formatter into a `String`.
+    fn job(format: Format, text: &str) -> impl FnOnce(&mut Scrubber) -> Result<String> + '_ {
+        move |s| {
+            let mut out = Vec::new();
+            scrub_stream(s, format, Cursor::new(text), &mut out)?;
+            Ok(String::from_utf8(out).expect("UTF-8"))
+        }
+    }
 
     #[test]
     fn default_pipeline_runs_all_detectors_and_round_trips() {
-        let mut s = Scrubber::with_default_detectors().unwrap();
+        let mut s = scrubber();
         let input = "mail a@corp.io, CF RSSMRA85T10A562S, ip 10.0.0.7";
         let out = s.scrub(input).unwrap();
         assert_eq!(out, "mail [EMAIL_1], CF [CODICE_FISCALE_1], ip [IP_1]");
         assert_eq!(s.vault().rehydrate(&out).unwrap(), input);
+    }
+
+    #[test]
+    fn preview_matches_commit_even_with_a_non_empty_vault() {
+        let mut s = scrubber();
+        s.commit(NONE, job(Format::Plain, "first alice@x.io"))
+            .unwrap();
+
+        let (preview, _) = s
+            .preview(NONE, job(Format::Plain, "only bob@x.io"))
+            .unwrap();
+        assert_eq!(preview, "only [EMAIL_2]"); // not [EMAIL_1]: alice already took it
+        assert_eq!(s.vault().len(), 1); // preview left no trace
+
+        let (committed, _) = s.commit(NONE, job(Format::Plain, "only bob@x.io")).unwrap();
+        assert_eq!(committed, preview);
+        assert_eq!(s.vault().len(), 2);
+    }
+
+    #[test]
+    fn preview_is_format_aware() {
+        let mut s = scrubber();
+        let doc = r#"{"db_password": "hunter2!", "n": 1.10}"#;
+        let (preview, report) = s.preview(NONE, job(Format::Json, doc)).unwrap();
+        assert_eq!(preview, r#"{"db_password": "[SECRET_1]", "n": 1.10}"#);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].category, Category::Secret);
+    }
+
+    #[test]
+    fn report_lists_distinct_values_with_counts_in_order() {
+        let mut s = scrubber();
+        let (_, report) = s
+            .preview(
+                NONE,
+                job(Format::Plain, "b@y.io a@x.io\nb@y.io 10.0.0.1\nb@y.io\n"),
+            )
+            .unwrap();
+        let summary: Vec<(&str, Option<&str>, usize)> = report
+            .iter()
+            .map(|v| (v.original.as_str(), v.placeholder.as_deref(), v.count))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("b@y.io", Some("[EMAIL_1]"), 3),
+                ("a@x.io", Some("[EMAIL_2]"), 1),
+                ("10.0.0.1", Some("[IP_1]"), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_ignore_by_value_covers_every_occurrence_and_every_format() {
+        let mut s = scrubber();
+        // A dense ID the entropy detector flags (known false positive), 3 times.
+        let fp = "Order2026_Item48_Ref9_Batch7_Ok1";
+        let csv = format!("id,mail\n{fp},a@x.io\n{fp},b@y.io\n{fp},a@x.io\n");
+        let (out, report) = s.preview(&[fp], job(Format::Csv, &csv)).unwrap();
+        assert_eq!(
+            out,
+            format!("id,mail\n{fp},[EMAIL_1]\n{fp},[EMAIL_2]\n{fp},[EMAIL_1]\n")
+        );
+        let ignored = report.iter().find(|v| v.original.as_str() == fp).unwrap();
+        assert_eq!((ignored.placeholder.as_deref(), ignored.count), (None, 3));
+    }
+
+    #[test]
+    fn ignore_list_does_not_leak_into_the_next_job_even_after_an_error() {
+        let mut s = scrubber();
+        let _ = s.preview(&["a@x.io"], |_| Err::<(), _>(VeilError::BinaryInput));
+        let (out, _) = s.preview(NONE, job(Format::Plain, "a@x.io")).unwrap();
+        assert_eq!(out, "[EMAIL_1]");
+    }
+
+    #[test]
+    fn preview_failing_midway_leaves_no_residue() {
+        let mut s = scrubber();
+        s.commit(NONE, job(Format::Plain, "keep@x.io")).unwrap();
+        // Rows 1-2 are scrubbed (vault grows), row 3 has a NUL -> BinaryInput.
+        let csv = "mail\na@x.io\nb@y.io\nbad\0cell\n";
+        let err = s.preview(NONE, job(Format::Csv, csv)).unwrap_err();
+        assert!(matches!(err, VeilError::BinaryInput));
+        assert_eq!(s.vault().len(), 1);
+        assert_eq!(s.vault().placeholder_of("a@x.io"), None);
+        // Counters were restored too: the next new value gets _2, not _4.
+        let (out, _) = s.commit(NONE, job(Format::Plain, "c@z.io")).unwrap();
+        assert_eq!(out, "[EMAIL_2]");
+    }
+
+    #[test]
+    fn failed_commit_rolls_back() {
+        let mut s = scrubber();
+        let err = s
+            .commit(NONE, |s| {
+                s.scrub("a@x.io")?;
+                Err::<(), _>(VeilError::BinaryInput)
+            })
+            .unwrap_err();
+        assert!(matches!(err, VeilError::BinaryInput));
+        assert!(s.vault().is_empty());
+    }
+
+    #[test]
+    fn report_debug_hides_the_original() {
+        let mut s = scrubber();
+        let (_, report) = s
+            .preview(NONE, job(Format::Plain, "TOPSECRET@x.io"))
+            .unwrap();
+        assert!(!format!("{report:?}").contains("TOPSECRET"));
     }
 }

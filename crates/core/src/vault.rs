@@ -28,7 +28,14 @@ use crate::error::Result;
 /// Deliberately NO `Debug` impl: `dbg!(secret)` or `{:?}` won't even compile,
 /// which is stronger than printing a redacted value at runtime.
 #[derive(PartialEq, Eq)]
-struct Secret(Zeroizing<String>);
+pub(crate) struct Secret(Zeroizing<String>);
+
+impl Secret {
+    /// The only place a secret is copied: exactly `len` bytes, never grown.
+    pub(crate) fn new(value: &str) -> Self {
+        Secret(Zeroizing::new(value.to_owned()))
+    }
+}
 
 impl Hash for Secret {
     // Must hash exactly like `str` so `Borrow<str>` lookups find the entry.
@@ -91,6 +98,12 @@ pub fn resolve_overlaps(findings: &[Finding]) -> Vec<Finding> {
     kept.into_values().collect()
 }
 
+/// See `Vault::checkpoint`.
+pub(crate) struct Checkpoint {
+    len: usize,
+    counters: HashMap<Category, usize>,
+}
+
 /// In-memory, bidirectional map between original values and placeholders.
 #[derive(Default)]
 pub struct Vault {
@@ -114,6 +127,31 @@ impl Vault {
 
     pub fn is_empty(&self) -> bool {
         self.placeholders.is_empty()
+    }
+
+    /// Placeholder already assigned to `original`, if any.
+    pub fn placeholder_of(&self, original: &str) -> Option<&str> {
+        self.by_original
+            .get(original)
+            .map(|&idx| self.placeholders[idx].as_str())
+    }
+
+    /// Savepoint: everything needed to undo the entries added after it.
+    /// Holds only a length and the (non-secret) counters: no secret is copied.
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            len: self.placeholders.len(),
+            counters: self.counters.clone(),
+        }
+    }
+
+    /// Undo every entry added since `checkpoint`. Entries are append-only and
+    /// indexed in insertion order, so "newer" simply means `idx >= len`.
+    /// Removed `Secret`s are dropped, which zeroes them.
+    pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
+        self.by_original.retain(|_, idx| *idx < checkpoint.len);
+        self.placeholders.truncate(checkpoint.len);
+        self.counters = checkpoint.counters;
     }
 
     /// Forget every mapping now. Dropping each `Secret` zeroes its heap
@@ -209,8 +247,7 @@ impl Vault {
             .push(format!("[{}_{}]", category.label(), counter));
         // `to_owned()` allocates exactly `len` bytes and the string never grows
         // afterwards, so no stale, un-zeroed copy is left behind by a realloc.
-        self.by_original
-            .insert(Secret(Zeroizing::new(original.to_owned())), idx);
+        self.by_original.insert(Secret::new(original), idx);
         idx
     }
 }
@@ -441,6 +478,35 @@ mod tests {
             .scrub(other, &[find(other, "b@y.io", Category::Email)])
             .unwrap();
         assert_eq!(out, "[EMAIL_1]");
+    }
+
+    #[test]
+    fn rollback_removes_only_newer_entries_and_restores_numbering() {
+        let mut vault = Vault::new();
+        let a = "a@x.io";
+        vault.scrub(a, &[find(a, a, Category::Email)]).unwrap();
+        let cp = vault.checkpoint();
+        let b = "b@y.io 1.2.3.4";
+        vault
+            .scrub(
+                b,
+                &[
+                    find(b, "b@y.io", Category::Email),
+                    find(b, "1.2.3.4", Category::IpAddress),
+                ],
+            )
+            .unwrap();
+        vault.rollback(cp);
+        assert_eq!(vault.len(), 1);
+        assert_eq!(vault.placeholder_of("a@x.io"), Some("[EMAIL_1]"));
+        assert_eq!(vault.placeholder_of("b@y.io"), None);
+        // Numbering continues as if the rolled-back scrub never happened.
+        assert_eq!(
+            vault
+                .scrub(b, &[find(b, "b@y.io", Category::Email)])
+                .unwrap(),
+            "[EMAIL_2] 1.2.3.4"
+        );
     }
 
     #[test]
