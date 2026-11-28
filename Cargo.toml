@@ -9,3 +9,10 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 thiserror = "2"
+
+# Smaller, faster release binaries. `panic` stays "unwind" on purpose: with
+# "abort" a panic would skip `Drop`, and the vault would not be zeroized.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
