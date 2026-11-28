@@ -1,0 +1,378 @@
+//! The `Vault`: reversible scrubbing.
+//!
+//! `scrub` replaces sensitive spans with deterministic placeholders
+//! (`[EMAIL_1]`, `[IBAN_2]`, ...) and remembers the mapping in RAM only.
+//! `rehydrate` puts the original values back into (for example) an LLM reply.
+//! Every original value is wiped from memory when the `Vault` is dropped.
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use zeroize::Zeroizing;
+
+use crate::detector::{Category, Finding};
+use crate::error::Result;
+
+/// An original sensitive value. Its heap buffer is zeroed on drop.
+///
+/// Newtype around `Zeroizing<String>` because `Zeroizing` implements neither
+/// `Hash` nor `Borrow<str>`, and the orphan rule forbids implementing foreign
+/// traits on a foreign type. Owning the wrapper lets us add both.
+///
+/// `PartialEq`/`Eq` are derived, so they compare the inner `String` exactly like
+/// `str` does: this keeps the `Borrow<str>` contract (Hash + Eq consistent).
+///
+/// Deliberately NO `Debug` impl: `dbg!(secret)` or `{:?}` won't even compile,
+/// which is stronger than printing a redacted value at runtime.
+#[derive(PartialEq, Eq)]
+struct Secret(Zeroizing<String>);
+
+impl Hash for Secret {
+    // Must hash exactly like `str` so `Borrow<str>` lookups find the entry.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for Secret {
+    // Lets us call `map.get(some_str)` without allocating a new `String`
+    // (which would be one more copy of the secret on the heap).
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Tie-breaker when two overlapping findings have the same length.
+/// Higher wins. Checksum-validated categories are the most trustworthy;
+/// the generic entropy detector is the least.
+///
+/// The match is exhaustive on purpose: adding a `Category` forces a decision here.
+fn priority(category: Category) -> u8 {
+    match category {
+        Category::Iban | Category::CodiceFiscale | Category::PartitaIva => 5,
+        Category::UrlCredentials => 4,
+        Category::ApiKey => 3,
+        Category::Email => 2,
+        Category::IpAddress => 1,
+        Category::Secret => 0,
+    }
+}
+
+/// Turn possibly-overlapping findings into a non-overlapping list, sorted by position.
+///
+/// Rule (greedy): longer span wins; equal length -> higher `priority`;
+/// still equal -> earlier start. Empty spans are dropped.
+/// Runs in O(n log n), so it scales to files with many findings.
+pub fn resolve_overlaps(findings: &[Finding]) -> Vec<Finding> {
+    let mut candidates: Vec<&Finding> = findings.iter().filter(|f| !f.span.is_empty()).collect();
+    candidates.sort_by(|a, b| {
+        b.span
+            .len()
+            .cmp(&a.span.len())
+            .then_with(|| priority(b.category).cmp(&priority(a.category)))
+            .then_with(|| a.span.start.cmp(&b.span.start))
+    });
+
+    // Accepted findings, keyed by start. They never overlap each other, so the
+    // only one that could collide with `f` is the last one starting before `f` ends.
+    let mut kept: BTreeMap<usize, Finding> = BTreeMap::new();
+    for f in candidates {
+        let collides = kept
+            .range(..f.span.end)
+            .next_back()
+            .is_some_and(|(_, k)| k.span.end > f.span.start);
+        if !collides {
+            kept.insert(f.span.start, f.clone());
+        }
+    }
+    kept.into_values().collect()
+}
+
+/// In-memory, bidirectional map between original values and placeholders.
+#[derive(Default)]
+pub struct Vault {
+    /// original value -> index into `placeholders`. Each secret is stored once.
+    by_original: HashMap<Secret, usize>,
+    /// index -> placeholder text, e.g. `"[EMAIL_1]"`. Not sensitive.
+    placeholders: Vec<String>,
+    /// Next number to hand out, per category.
+    counters: HashMap<Category, usize>,
+}
+
+impl Vault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of distinct original values stored.
+    pub fn len(&self) -> usize {
+        self.placeholders.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.placeholders.is_empty()
+    }
+
+    /// Replace every finding in `input` with its placeholder.
+    ///
+    /// The same original value always gets the same placeholder, also across
+    /// multiple calls (useful when a big file is scrubbed in chunks).
+    /// If any span is invalid, returns an error and leaves the vault unchanged.
+    pub fn scrub(&mut self, input: &str, findings: &[Finding]) -> Result<String> {
+        let resolved = resolve_overlaps(findings);
+
+        // Validate every span first, so a failure can't leave a half-filled vault.
+        let originals: Vec<&str> = resolved
+            .iter()
+            .map(|f| f.text(input))
+            .collect::<Result<_>>()?;
+
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0;
+        for (finding, original) in resolved.iter().zip(originals) {
+            // Slicing can't panic: `text()` proved both span ends are char
+            // boundaries, and `cursor` is a previous (validated) span end.
+            out.push_str(&input[cursor..finding.span.start]);
+            let idx = self.index_for(original, finding.category);
+            out.push_str(&self.placeholders[idx]);
+            cursor = finding.span.end;
+        }
+        out.push_str(&input[cursor..]);
+        Ok(out)
+    }
+
+    /// Replace every known placeholder in `text` with its original value,
+    /// in a single linear pass (Aho-Corasick). Unknown placeholders,
+    /// e.g. `[EMAIL_99]` invented by an LLM, are left untouched.
+    pub fn rehydrate(&self, text: &str) -> Result<String> {
+        if self.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let (patterns, originals): (Vec<&str>, Vec<&str>) = self
+            .by_original
+            .iter()
+            .map(|(secret, &idx)| (self.placeholders[idx].as_str(), secret.0.as_str()))
+            .unzip();
+
+        // LeftmostLongest: at any position, prefer the longest placeholder.
+        let matcher = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)?;
+        Ok(matcher.replace_all(text, &originals))
+    }
+
+    /// Index of the placeholder for `original`, creating it if new.
+    /// Returns a `usize` (Copy) instead of `&str` so the caller's borrow of
+    /// `self` ends here and doesn't fight later `&mut self` calls.
+    fn index_for(&mut self, original: &str, category: Category) -> usize {
+        if let Some(&idx) = self.by_original.get(original) {
+            return idx;
+        }
+        let counter = self.counters.entry(category).or_insert(0);
+        *counter += 1;
+        let idx = self.placeholders.len();
+        self.placeholders
+            .push(format!("[{}_{}]", category.label(), counter));
+        // `to_owned()` allocates exactly `len` bytes and the string never grows
+        // afterwards, so no stale, un-zeroed copy is left behind by a realloc.
+        self.by_original
+            .insert(Secret(Zeroizing::new(original.to_owned())), idx);
+        idx
+    }
+}
+
+/// Hand-written so `{:?}` can never print a secret into logs.
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("entries", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::VeilError;
+
+    /// Test helper: build findings by locating literal substrings.
+    fn find(input: &str, needle: &str, category: Category) -> Finding {
+        let start = input.find(needle).expect("needle must be in input");
+        Finding::new(start..start + needle.len(), category)
+    }
+
+    // ---------- resolve_overlaps ----------
+
+    #[test]
+    fn longer_span_wins_over_contained_one() {
+        let input = "https://bob:pw@bob@example.com";
+        let url = Finding::new(0..input.len(), Category::UrlCredentials);
+        let email = find(input, "bob@example.com", Category::Email);
+        assert_eq!(resolve_overlaps(&[email, url.clone()]), vec![url]);
+    }
+
+    #[test]
+    fn equal_length_uses_category_priority() {
+        let secret = Finding::new(0..10, Category::Secret);
+        let api = Finding::new(0..10, Category::ApiKey);
+        assert_eq!(resolve_overlaps(&[secret, api.clone()]), vec![api]);
+    }
+
+    #[test]
+    fn partial_overlap_keeps_only_the_longer() {
+        let a = Finding::new(0..8, Category::Email);
+        let b = Finding::new(5..20, Category::Secret);
+        assert_eq!(resolve_overlaps(&[a, b.clone()]), vec![b]);
+    }
+
+    #[test]
+    fn adjacent_spans_both_survive_and_come_out_sorted() {
+        let a = Finding::new(10..15, Category::Email);
+        let b = Finding::new(0..10, Category::IpAddress);
+        assert_eq!(resolve_overlaps(&[a.clone(), b.clone()]), vec![b, a]);
+    }
+
+    #[test]
+    fn empty_spans_are_ignored() {
+        assert!(resolve_overlaps(&[Finding::new(3..3, Category::Email)]).is_empty());
+    }
+
+    // ---------- scrub ----------
+
+    #[test]
+    fn scrub_replaces_and_numbers_per_category() {
+        let input = "a@x.io 1.2.3.4 b@y.io";
+        let findings = [
+            find(input, "a@x.io", Category::Email),
+            find(input, "1.2.3.4", Category::IpAddress),
+            find(input, "b@y.io", Category::Email),
+        ];
+        let mut vault = Vault::new();
+        assert_eq!(
+            vault.scrub(input, &findings).unwrap(),
+            "[EMAIL_1] [IP_1] [EMAIL_2]"
+        );
+        assert_eq!(vault.len(), 3);
+    }
+
+    #[test]
+    fn same_value_gets_same_placeholder_across_calls() {
+        let mut vault = Vault::new();
+        let first = "user a@x.io";
+        let second = "again a@x.io and b@y.io";
+        vault
+            .scrub(first, &[find(first, "a@x.io", Category::Email)])
+            .unwrap();
+        let out = vault
+            .scrub(
+                second,
+                &[
+                    find(second, "a@x.io", Category::Email),
+                    find(second, "b@y.io", Category::Email),
+                ],
+            )
+            .unwrap();
+        assert_eq!(out, "again [EMAIL_1] and [EMAIL_2]");
+    }
+
+    #[test]
+    fn scrub_handles_multibyte_text_around_findings() {
+        let input = "Città: è a@x.io 🚀";
+        let mut vault = Vault::new();
+        let out = vault
+            .scrub(input, &[find(input, "a@x.io", Category::Email)])
+            .unwrap();
+        assert_eq!(out, "Città: è [EMAIL_1] 🚀");
+    }
+
+    #[test]
+    fn invalid_span_errors_and_leaves_vault_untouched() {
+        let input = "a@x.io";
+        let good = find(input, "a@x.io", Category::Email);
+        let bad = Finding::new(10..20, Category::Secret);
+        let mut vault = Vault::new();
+        let err = vault.scrub(input, &[good, bad]).unwrap_err();
+        assert!(matches!(err, VeilError::InvalidSpan { .. }));
+        assert!(vault.is_empty());
+    }
+
+    // ---------- rehydrate ----------
+
+    #[test]
+    fn round_trip_restores_original() {
+        let input = "login bob@corp.com from 10.0.0.1, key sk_live_abc123";
+        let findings = [
+            find(input, "bob@corp.com", Category::Email),
+            find(input, "10.0.0.1", Category::IpAddress),
+            find(input, "sk_live_abc123", Category::ApiKey),
+        ];
+        let mut vault = Vault::new();
+        let scrubbed = vault.scrub(input, &findings).unwrap();
+        assert!(!scrubbed.contains("bob@corp.com"));
+        assert_eq!(vault.rehydrate(&scrubbed).unwrap(), input);
+    }
+
+    #[test]
+    fn rehydrate_llm_reply_with_reordered_and_repeated_placeholders() {
+        let input = "a@x.io";
+        let mut vault = Vault::new();
+        vault
+            .scrub(input, &[find(input, "a@x.io", Category::Email)])
+            .unwrap();
+        let reply = "Write to [EMAIL_1]. Again: [EMAIL_1]!";
+        assert_eq!(
+            vault.rehydrate(reply).unwrap(),
+            "Write to a@x.io. Again: a@x.io!"
+        );
+    }
+
+    #[test]
+    fn rehydrate_leaves_unknown_placeholders_alone() {
+        let input = "a@x.io";
+        let mut vault = Vault::new();
+        vault
+            .scrub(input, &[find(input, "a@x.io", Category::Email)])
+            .unwrap();
+        assert_eq!(
+            vault.rehydrate("[EMAIL_1] [EMAIL_10] [IP_1]").unwrap(),
+            "a@x.io [EMAIL_10] [IP_1]"
+        );
+    }
+
+    #[test]
+    fn rehydrate_distinguishes_email_1_from_email_10() {
+        let mut vault = Vault::new();
+        let input: String = (0..10).map(|i| format!("u{i}@x.io ")).collect();
+        let findings: Vec<Finding> = (0..10)
+            .map(|i| find(&input, &format!("u{i}@x.io"), Category::Email))
+            .collect();
+        let scrubbed = vault.scrub(&input, &findings).unwrap();
+        assert!(scrubbed.contains("[EMAIL_10]"));
+        assert_eq!(
+            vault.rehydrate("[EMAIL_10] [EMAIL_1]").unwrap(),
+            "u9@x.io u0@x.io"
+        );
+    }
+
+    #[test]
+    fn empty_vault_rehydrate_is_identity() {
+        assert_eq!(Vault::new().rehydrate("[EMAIL_1]").unwrap(), "[EMAIL_1]");
+    }
+
+    // ---------- hygiene ----------
+
+    #[test]
+    fn debug_output_never_contains_secrets() {
+        let input = "sk_live_TOPSECRET";
+        let mut vault = Vault::new();
+        vault
+            .scrub(input, &[Finding::new(0..input.len(), Category::ApiKey)])
+            .unwrap();
+        let dbg = format!("{vault:?}");
+        assert!(!dbg.contains("TOPSECRET"));
+        assert!(dbg.contains("entries: 1"));
+    }
+}

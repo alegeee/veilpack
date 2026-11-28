@@ -4,6 +4,8 @@
 
 pub mod detector;
 pub mod error;
+pub mod vault;
 
 pub use detector::{Category, Detector, Finding};
 pub use error::{Result, VeilError};
+pub use vault::{Vault, resolve_overlaps};

@@ -14,7 +14,15 @@ pub enum VeilError {
 
     /// A finding's byte span does not fit the input it claims to come from.
     #[error("invalid span {start}..{end} for input of length {len}")]
-    InvalidSpan { start: usize, end: usize, len: usize },
+    InvalidSpan {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
+
+    /// The placeholder matcher used by `rehydrate` could not be built.
+    #[error("failed to build placeholder matcher: {0}")]
+    Matcher(#[from] aho_corasick::BuildError),
 }
 
 /// Crate-wide shorthand: `Result<T>` means `Result<T, VeilError>`.
@@ -38,7 +46,11 @@ mod tests {
 
     #[test]
     fn invalid_span_message_is_readable() {
-        let err = VeilError::InvalidSpan { start: 5, end: 12, len: 8 };
+        let err = VeilError::InvalidSpan {
+            start: 5,
+            end: 12,
+            len: 8,
+        };
         assert_eq!(err.to_string(), "invalid span 5..12 for input of length 8");
     }
 }

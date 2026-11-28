@@ -138,7 +138,11 @@ mod tests {
         let f = Finding::new(3..99, Category::Secret);
         assert!(matches!(
             f.text("short"),
-            Err(VeilError::InvalidSpan { start: 3, end: 99, len: 5 })
+            Err(VeilError::InvalidSpan {
+                start: 3,
+                end: 99,
+                len: 5
+            })
         ));
     }
 
@@ -152,8 +156,14 @@ mod tests {
     #[test]
     fn detectors_work_as_trait_objects() {
         let detectors: Vec<Box<dyn Detector>> = vec![
-            Box::new(NeedleDetector { needle: "key", category: Category::ApiKey }),
-            Box::new(NeedleDetector { needle: "@", category: Category::Email }),
+            Box::new(NeedleDetector {
+                needle: "key",
+                category: Category::ApiKey,
+            }),
+            Box::new(NeedleDetector {
+                needle: "@",
+                category: Category::Email,
+            }),
         ];
         let input = "key=abc a@b key";
         let findings: Vec<Finding> = detectors.iter().flat_map(|d| d.detect(input)).collect();
