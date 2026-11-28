@@ -1,0 +1,270 @@
+//! End-to-end tests: run the real `veil` binary as a child process.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn veil(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_veil"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn veil");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait veil")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8(o.stderr.clone()).unwrap()
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn scrub_stdin_to_stdout() {
+    let out = veil(&["scrub"], "login a@x.io from 10.0.0.9\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "login [EMAIL_1] from [IP_1]\n");
+}
+
+#[test]
+fn format_is_guessed_from_extension_and_can_be_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("data.csv");
+    fs::write(&csv, "partita_iva;email\n01234567897;a@x.io\n").unwrap();
+    let out = veil(&["scrub", path_str(&csv)], "");
+    assert_eq!(
+        stdout(&out),
+        "partita_iva;email\n[PARTITA_IVA_1];[EMAIL_1]\n"
+    );
+
+    let txt = dir.path().join("payload.txt");
+    fs::write(&txt, r#"{"db_password": "hunter2!"}"#).unwrap();
+    let out = veil(&["scrub", path_str(&txt), "--format", "json"], "");
+    assert_eq!(stdout(&out), r#"{"db_password": "[SECRET_1]"}"#);
+}
+
+#[test]
+fn scrub_folder_mirrors_tree_with_shared_numbering() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    fs::create_dir_all(input.path().join("sub")).unwrap();
+    fs::write(input.path().join("a.log"), "user a@x.io\n").unwrap();
+    fs::write(input.path().join("sub/b.log"), "again a@x.io and b@y.io\n").unwrap();
+    fs::write(input.path().join("img.bin"), b"\x00\x01\x02").unwrap();
+
+    let out = veil(
+        &[
+            "scrub",
+            path_str(input.path()),
+            "-o",
+            path_str(output.path()),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(output.path().join("a.log")).unwrap(),
+        "user [EMAIL_1]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(output.path().join("sub/b.log")).unwrap(),
+        "again [EMAIL_1] and [EMAIL_2]\n"
+    );
+    assert!(!output.path().join("img.bin").exists());
+    assert!(stderr(&out).contains("skipped (binary)"));
+}
+
+#[test]
+fn folder_without_output_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = veil(&["scrub", path_str(dir.path())], "");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("-o <DIR>"));
+}
+
+#[test]
+fn refuses_to_overwrite_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.log");
+    fs::write(&file, "a@x.io\n").unwrap();
+    let out = veil(&["scrub", path_str(&file), "-o", path_str(&file)], "");
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a@x.io\n"); // untouched
+}
+
+#[test]
+fn invalid_json_fails_and_leaves_no_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad.json");
+    let output = dir.path().join("out.json");
+    fs::write(&input, r#"{"a": "#).unwrap();
+    let out = veil(&["scrub", path_str(&input), "-o", path_str(&output)], "");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("invalid JSON"));
+    assert!(!output.exists());
+}
+
+#[test]
+fn session_round_trip_entirely_in_ram() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prod.log");
+    fs::write(
+        &log,
+        "db=postgres://svc:Pa55w0rd@10.1.2.3/app owner=mario@corp.it\n",
+    )
+    .unwrap();
+
+    // What a user would type: paste the AI's answer, end with `.`, then quit.
+    let commands = "rehydrate\n\
+                    Rotate [URL_CREDENTIALS_1] and notify [EMAIL_1] about [IP_1].\n\
+                    Unknown [EMAIL_9] stays.\n\
+                    .\n\
+                    stats\n\
+                    quit\n";
+    let out = veil(&["session", path_str(&log)], commands);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "db=postgres://[URL_CREDENTIALS_1]@[IP_1]/app owner=[EMAIL_1]\n\
+         Rotate svc:Pa55w0rd and notify mario@corp.it about 10.1.2.3.\n\
+         Unknown [EMAIL_9] stays.\n"
+    );
+    assert!(stderr(&out).contains("3 distinct value(s) hidden"));
+    // Nothing besides the input file was written to the folder.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn session_errors_do_not_end_the_session() {
+    let commands = "scrub /no/such/file\nbogus\nscrub -\nstats\nquit\n";
+    let out = veil(&["session"], commands);
+    assert!(out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("unknown command `bogus`"));
+    assert!(err.contains("stdin is the prompt"));
+    assert!(err.contains("0 distinct value(s) hidden")); // still alive after errors
+}
+
+// ---------- path identity (case, symlinks, relative paths, hard links) ----------
+
+fn veil_in(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_veil"))
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run veil")
+}
+
+#[test]
+fn refuses_input_aliases_relative_symlinked_and_hard_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.log");
+    fs::write(&file, "a@x.io\n").unwrap();
+
+    // Relative input vs absolute output (on macOS the temp dir also lives behind
+    // the /var -> /private/var symlink, so one side goes through it).
+    let canonical = fs::canonicalize(&file).unwrap();
+    let out = veil_in(
+        dir.path(),
+        &["scrub", "./a.log", "-o", path_str(&canonical)],
+    );
+    assert!(!out.status.success(), "relative vs canonical");
+
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let out = veil_in(dir.path(), &["scrub", "a.log", "-o", "link.log"]);
+        assert!(!out.status.success(), "symlink");
+
+        let hard = dir.path().join("hard.log");
+        fs::hard_link(&file, &hard).unwrap();
+        let out = veil_in(dir.path(), &["scrub", "a.log", "-o", "hard.log"]);
+        assert!(!out.status.success(), "hard link");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a@x.io\n");
+}
+
+#[test]
+fn refuses_differently_cased_output_on_case_insensitive_fs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.log"), "a@x.io\n").unwrap();
+    if !dir.path().join("A.LOG").exists() {
+        return; // case-sensitive file system (typical Linux): nothing to test
+    }
+    let out = veil_in(dir.path(), &["scrub", "a.log", "-o", "A.log"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.log")).unwrap(),
+        "a@x.io\n"
+    );
+}
+
+#[test]
+fn refuses_output_folder_inside_input_via_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("in")).unwrap();
+    fs::write(dir.path().join("in/a.log"), "a@x.io\n").unwrap();
+    let out = veil_in(dir.path(), &["scrub", "in", "-o", "./in/../in/clean"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must not be inside"));
+}
+
+// ---------- Ctrl+C ----------
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_wipes_the_vault_and_exits_130() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a.log");
+    fs::write(&log, "a@x.io\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_veil"))
+        .args(["session", path_str(&log)])
+        .stdin(Stdio::piped()) // kept open: the prompt waits on read_line
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the prompt is idle on stdin (handler installed, lock released).
+    let mut stderr = child.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 256];
+    while !String::from_utf8_lossy(&seen).contains("veil> ") {
+        let n = stderr.read(&mut buf).unwrap();
+        assert!(n > 0, "veil exited before showing the prompt");
+        seen.extend_from_slice(&buf[..n]);
+    }
+
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = child.wait().unwrap();
+    stderr.read_to_end(&mut seen).unwrap();
+
+    assert_eq!(status.code(), Some(130));
+    assert!(String::from_utf8_lossy(&seen).contains("interrupted: map wiped from memory"));
+}

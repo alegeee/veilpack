@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core"]
+members = ["crates/cli","crates/core"]
 # crates/cli and crates/app join the workspace in later steps.
 
 [workspace.package]
