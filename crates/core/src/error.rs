@@ -23,6 +23,10 @@ pub enum VeilError {
     /// The placeholder matcher used by `rehydrate` could not be built.
     #[error("failed to build placeholder matcher: {0}")]
     Matcher(#[from] aho_corasick::BuildError),
+
+    /// A detector pattern failed to compile.
+    #[error("invalid detector pattern: {0}")]
+    Pattern(#[from] regex::Error),
 }
 
 /// Crate-wide shorthand: `Result<T>` means `Result<T, VeilError>`.

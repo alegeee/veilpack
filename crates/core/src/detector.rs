@@ -16,7 +16,8 @@ pub enum Category {
     UrlCredentials,
     /// Known API key / token formats (AWS, GitHub, `.env` secrets...).
     ApiKey,
-    /// Unknown high-entropy string flagged by the entropy detector.
+    /// Generic secret: a `.env`-style assigned value or an unknown
+    /// high-entropy string flagged by the entropy detector.
     Secret,
     Iban,
     /// Italian fiscal code.
