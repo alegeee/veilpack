@@ -10,12 +10,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::Zeroizing;
 
 use crate::detector::{Category, Detector, Finding};
 use crate::detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
-use crate::error::Result;
+use crate::error::{Result, VeilError};
 use crate::vault::{Secret, Vault, resolve_overlaps};
 
 /// One distinct sensitive value seen during a job.
@@ -70,6 +72,9 @@ pub struct Scrubber {
     ignored: HashSet<Secret>,
     /// Active only inside `preview` / `commit`.
     recorder: Option<Recorder>,
+    /// Cooperative cancellation: formats poll it once per unit (line, JSON
+    /// string, CSV record) through `check_cancelled`.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Scrubber {
@@ -79,6 +84,23 @@ impl Scrubber {
             vault: Vault::new(),
             ignored: HashSet::new(),
             recorder: None,
+            cancel: None,
+        }
+    }
+
+    /// Share a flag that stops any running job when set to `true`: the job
+    /// returns `VeilError::Cancelled`, so `preview`/`commit` roll the vault
+    /// back as for any other error.
+    pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = Some(flag);
+    }
+
+    /// Called by the formats once per unit of work. `Relaxed` is enough: we
+    /// only need to see the store eventually, not order other memory with it.
+    pub fn check_cancelled(&self) -> Result<()> {
+        match &self.cancel {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(VeilError::Cancelled),
+            _ => Ok(()),
         }
     }
 
@@ -327,5 +349,30 @@ mod tests {
             .preview(NONE, job(Format::Plain, "TOPSECRET@x.io"))
             .unwrap();
         assert!(!format!("{report:?}").contains("TOPSECRET"));
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_every_format_and_rolls_back() {
+        let mut s = scrubber();
+        let flag = Arc::new(AtomicBool::new(false));
+        s.set_cancel_flag(Arc::clone(&flag));
+        s.commit(NONE, job(Format::Plain, "a@x.io")).unwrap();
+
+        flag.store(true, Ordering::Relaxed);
+        let inputs = [
+            (Format::Plain, "b@x.io\n"),
+            (Format::Json, r#"{"e": "b@x.io"}"#),
+            (Format::Ndjson, r#"{"e": "b@x.io"}"#),
+            (Format::Csv, "e\nb@x.io\n"),
+        ];
+        for (format, input) in inputs {
+            let err = s.commit(NONE, job(format, input)).unwrap_err();
+            assert!(matches!(err, VeilError::Cancelled), "{format:?}");
+        }
+        assert_eq!(s.vault().len(), 1); // nothing from the cancelled jobs
+
+        flag.store(false, Ordering::Relaxed);
+        let (out, _) = s.commit(NONE, job(Format::Plain, "b@x.io")).unwrap();
+        assert_eq!(out, "[EMAIL_2]");
     }
 }

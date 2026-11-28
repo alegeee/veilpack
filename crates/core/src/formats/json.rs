@@ -162,6 +162,7 @@ fn decode(quoted: &str) -> Result<Zeroizing<String>> {
 /// Returns the replacement for a quoted string (quotes included),
 /// or `None` if nothing was found and the original bytes must stay.
 fn scrub_string(scrubber: &mut Scrubber, quoted: &str, role: Role) -> Result<Option<String>> {
+    scrubber.check_cancelled()?;
     let raw = &quoted[1..quoted.len() - 1];
 
     if !raw.contains('\\') {

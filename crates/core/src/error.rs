@@ -40,6 +40,11 @@ pub enum VeilError {
     #[error("input looks like a binary file (contains NUL bytes), not text")]
     BinaryInput,
 
+    /// The job was stopped through the scrubber's cancel flag (e.g. the app
+    /// is closing). Any vault entries it added have been rolled back.
+    #[error("cancelled")]
+    Cancelled,
+
     /// Walking a directory failed (permissions, broken symlink...).
     #[error("directory walk failed: {0}")]
     Walk(#[from] ignore::Error),

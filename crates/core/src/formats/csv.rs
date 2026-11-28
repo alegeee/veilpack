@@ -106,6 +106,7 @@ pub fn scrub_csv<R: BufRead, W: Write>(
     let mut record = ByteRecord::new();
     let mut is_header = true;
     while csv_in.read_byte_record(&mut record)? {
+        scrubber.check_cancelled()?;
         // `Cow`: clean UTF-8 cells are borrowed from `record`; only decoded or
         // scrubbed cells allocate.
         let mut cells: Vec<Cow<'_, str>> = Vec::with_capacity(record.len());

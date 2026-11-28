@@ -34,6 +34,7 @@ pub fn scrub_lines<R: BufRead, W: Write>(
         if reader.read_line(&mut line)? == 0 {
             break; // EOF
         }
+        scrubber.check_cancelled()?;
         writer.write_all(scrubber.scrub(&line)?.as_bytes())?;
     }
     writer.flush()?;
