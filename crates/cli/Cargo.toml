@@ -4,6 +4,7 @@ description = "Command-line interface for VeilPack: offline, reversible sanitize
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "veil"

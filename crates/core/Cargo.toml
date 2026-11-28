@@ -4,6 +4,7 @@ description = "Offline, reversible, format-aware sanitizer for structured data."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 aho-corasick = "1"

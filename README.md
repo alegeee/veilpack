@@ -40,7 +40,7 @@ Checksums keep false positives down: a random 11-digit number is not a
 Requires Rust 1.88+.
 
 ```console
-$ git clone <this repository> && cd veilpack
+$ git clone https://github.com/alegeee/veilpack && cd veilpack
 $ cargo install --path crates/cli
 ```
 
