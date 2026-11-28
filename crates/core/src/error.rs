@@ -1,0 +1,44 @@
+//! Typed errors for the core crate.
+
+use thiserror::Error;
+
+/// Every fallible operation in `veil-core` returns this error type.
+///
+/// New variants are added only when a module actually needs them
+/// (e.g. JSON/CSV parse errors arrive together with `formats/`).
+#[derive(Debug, Error)]
+pub enum VeilError {
+    /// Reading or writing a file/stream failed.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// A finding's byte span does not fit the input it claims to come from.
+    #[error("invalid span {start}..{end} for input of length {len}")]
+    InvalidSpan { start: usize, end: usize, len: usize },
+}
+
+/// Crate-wide shorthand: `Result<T>` means `Result<T, VeilError>`.
+pub type Result<T> = std::result::Result<T, VeilError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_error_converts_with_question_mark() {
+        fn fails() -> Result<()> {
+            let io = std::io::Error::new(std::io::ErrorKind::NotFound, "missing.log");
+            Err(io)?; // `?` calls `From<io::Error> for VeilError` for us
+            Ok(())
+        }
+        let err = fails().unwrap_err();
+        assert!(matches!(err, VeilError::Io(_)));
+        assert_eq!(err.to_string(), "I/O error: missing.log");
+    }
+
+    #[test]
+    fn invalid_span_message_is_readable() {
+        let err = VeilError::InvalidSpan { start: 5, end: 12, len: 8 };
+        assert_eq!(err.to_string(), "invalid span 5..12 for input of length 8");
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "veil-core"
+description = "Offline, reversible, format-aware sanitizer for structured data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
