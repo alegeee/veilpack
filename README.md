@@ -37,12 +37,43 @@ Checksums keep false positives down: a random 11-digit number is not a
 
 ## Install
 
+### Prebuilt binaries
+
+Download the archive for your platform from the
+[latest release](https://github.com/alegeee/veilpack/releases/latest):
+
+| Platform | Archive |
+|---|---|
+| Linux x86_64 (static, any distro) | `veil-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 (static, any distro) | `veil-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple Silicon | `veil-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `veil-<version>-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `veil-<version>-x86_64-pc-windows-msvc.zip` |
+
+The Linux builds are statically linked against musl: no glibc version
+requirement, so they also run on older distros and in Alpine containers.
+
+```console
+$ V=v0.1.1 T=x86_64-unknown-linux-musl
+$ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
+$ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
+$ sha256sum --check --ignore-missing SHA256SUMS.txt
+$ tar xzf veil-$V-$T.tar.gz && sudo mv veil-$V-$T/veil /usr/local/bin/
+```
+
+On macOS use `shasum -a 256 --check --ignore-missing SHA256SUMS.txt`. The
+binaries are not notarized: if the archive was downloaded with a browser, run
+`xattr -d com.apple.quarantine veil` once before the first launch.
+
+### From source
+
 Requires Rust 1.88+.
 
 ```console
-$ git clone https://github.com/alegeee/veilpack && cd veilpack
-$ cargo install --path crates/cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.1.1 veil-cli
 ```
+
+or from a clone: `cargo install --path crates/cli`.
 
 ## Usage
 
