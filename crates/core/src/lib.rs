@@ -8,9 +8,12 @@ pub mod error;
 pub mod formats;
 pub mod pipeline;
 pub mod vault;
+pub mod walker;
 
 pub use detector::{Category, Detector, Finding};
 pub use detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 pub use error::{Result, VeilError};
+pub use formats::{Format, scrub_stream};
 pub use pipeline::Scrubber;
 pub use vault::{Vault, resolve_overlaps};
+pub use walker::{Walk, walk};
