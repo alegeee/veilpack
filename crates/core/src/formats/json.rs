@@ -18,8 +18,8 @@ use std::io::{BufRead, Write};
 use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
-use super::field::{field_hint, hint_findings};
-use crate::detector::{Category, Finding};
+use super::field::{Role, field_hint, findings_for};
+use crate::detector::Category;
 use crate::error::Result;
 use crate::pipeline::Scrubber;
 
@@ -157,24 +157,6 @@ pub fn scrub_ndjson<R: BufRead, W: Write>(
 /// `Zeroizing` because a decoded value may be personal data.
 fn decode(quoted: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(serde_json::from_str::<String>(quoted)?))
-}
-
-/// What a string is, which decides which findings apply to it.
-#[derive(Clone, Copy)]
-enum Role {
-    /// Object key: strong detectors only (no `Secret`), no field hint.
-    Key,
-    /// Value, with the hint from its field name (if any).
-    Value(Option<Category>),
-}
-
-fn findings_for(scrubber: &Scrubber, text: &str, role: Role) -> Vec<Finding> {
-    let mut findings = scrubber.detect(text);
-    match role {
-        Role::Key => findings.retain(|f| f.category != Category::Secret),
-        Role::Value(hint) => findings.extend(hint_findings(text, hint)),
-    }
-    findings
 }
 
 /// Returns the replacement for a quoted string (quotes included),

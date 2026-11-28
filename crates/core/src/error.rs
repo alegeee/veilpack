@@ -31,6 +31,18 @@ pub enum VeilError {
     /// Input declared as JSON is not valid JSON (or a string failed to re-encode).
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Input declared as CSV could not be read or written.
+    #[error("invalid CSV: {0}")]
+    Csv(#[from] csv::Error),
+
+    /// The input contains NUL bytes: a binary file, not text.
+    #[error("input looks like a binary file (contains NUL bytes), not text")]
+    BinaryInput,
+
+    /// Walking a directory failed (permissions, broken symlink...).
+    #[error("directory walk failed: {0}")]
+    Walk(#[from] ignore::Error),
 }
 
 /// Crate-wide shorthand: `Result<T>` means `Result<T, VeilError>`.

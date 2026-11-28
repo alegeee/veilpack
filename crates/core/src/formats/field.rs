@@ -7,6 +7,7 @@
 use crate::detector::{Category, Finding};
 use crate::detectors::eu_gdpr::valid_partita_iva;
 use crate::detectors::regex::is_env_reference;
+use crate::pipeline::Scrubber;
 
 /// Normalized field names (lowercase ASCII letters/digits only) that mark
 /// the whole value as a secret, matched as a SUFFIX: `db_password`,
@@ -73,6 +74,26 @@ pub(crate) fn hint_findings(value: &str, hint: Option<Category>) -> Vec<Finding>
         }
         _ => Vec::new(),
     }
+}
+
+/// What a string is in a structured document; decides which findings apply.
+#[derive(Clone, Copy)]
+pub(crate) enum Role {
+    /// JSON key or CSV header cell: strong detectors only (email, IP, IBAN...),
+    /// never generic `Secret` heuristics, so ordinary names stay readable.
+    Key,
+    /// A value, with the hint from its field name (if any).
+    Value(Option<Category>),
+}
+
+/// Detector findings for `text`, adjusted for its role.
+pub(crate) fn findings_for(scrubber: &Scrubber, text: &str, role: Role) -> Vec<Finding> {
+    let mut findings = scrubber.detect(text);
+    match role {
+        Role::Key => findings.retain(|f| f.category != Category::Secret),
+        Role::Value(hint) => findings.extend(hint_findings(text, hint)),
+    }
+    findings
 }
 
 #[cfg(test)]
