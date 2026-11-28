@@ -27,6 +27,10 @@ pub enum VeilError {
     /// A detector pattern failed to compile.
     #[error("invalid detector pattern: {0}")]
     Pattern(#[from] regex::Error),
+
+    /// Input declared as JSON is not valid JSON (or a string failed to re-encode).
+    #[error("invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 /// Crate-wide shorthand: `Result<T>` means `Result<T, VeilError>`.

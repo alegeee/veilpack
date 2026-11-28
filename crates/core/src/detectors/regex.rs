@@ -102,12 +102,19 @@ impl Detector for RegexDetector {
 fn real_secret_value(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     let value = input.get(span.clone())?;
     let all_digits = value.bytes().all(|b| b.is_ascii_digit());
-    let braced_ref = value.starts_with("${");
-    let bare_ref = value.strip_prefix('$').is_some_and(|name| {
-        name.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    });
-    (!(all_digits || braced_ref || bare_ref)).then_some(span)
+    (!(all_digits || is_env_reference(value))).then_some(span)
+}
+
+/// `${ANYTHING}` or `$UPPER_SNAKE_CASE`: a pointer to an environment
+/// variable, not a secret. `$ecretP4ss` (not upper snake case) is NOT a reference.
+pub(crate) fn is_env_reference(value: &str) -> bool {
+    value.starts_with("${")
+        || value.strip_prefix('$').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
 }
 
 /// Drops emails that sit inside a URL authority (`scheme://HERE/...`):

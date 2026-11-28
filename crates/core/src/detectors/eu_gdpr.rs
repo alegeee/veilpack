@@ -209,7 +209,7 @@ fn valid_codice_fiscale(input: &str, span: Range<usize>) -> Option<Range<usize>>
 
 /// Luhn checksum over 11 digits (the last one is the check digit).
 /// Odd positions (0-indexed) are doubled, subtracting 9 when the result is > 9.
-fn valid_partita_iva(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+pub(crate) fn valid_partita_iva(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     let digits = input.get(span.clone())?.as_bytes();
     if digits.len() != 11 || digits.iter().all(|&b| b == b'0') {
         return None;

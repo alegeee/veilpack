@@ -1,0 +1,160 @@
+//! Field-name context for structured formats (JSON keys, CSV headers).
+//!
+//! A bare value like `"mySecretPassword99"` looks harmless on its own; the
+//! field name (`db_password`) is what tells us it's a secret. Formats pass the
+//! name here and get extra findings on top of the normal detectors.
+
+use crate::detector::{Category, Finding};
+use crate::detectors::eu_gdpr::valid_partita_iva;
+use crate::detectors::regex::is_env_reference;
+
+/// Normalized field names (lowercase ASCII letters/digits only) that mark
+/// the whole value as a secret, matched as a SUFFIX: `db_password`,
+/// `clientSecret`, `X-Api-Key` all qualify.
+/// Deliberately no bare `key`/`token`: that would flag `primary_key`, `max_tokens`...
+const SECRET_SUFFIXES: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "apikey",
+    "secretkey",
+    "secretaccesskey",
+    "privatekey",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "bearertoken",
+    "sessiontoken",
+    "idtoken",
+];
+/// Names that only count as secret when they are the WHOLE field name.
+const SECRET_EXACT: &[&str] = &["pwd", "pass", "token", "auth", "authorization"];
+/// Partita IVA field names (suffix). The value must also pass the checksum,
+/// so `vat_rate: "22"` is never flagged.
+const PIVA_SUFFIXES: &[&str] = &["partitaiva", "piva", "vat", "vatnumber", "vatno", "vatid"];
+
+/// What a field name tells us about its value.
+pub(crate) fn field_hint(name: &str) -> Option<Category> {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    // Plurals: `api_keys`, `passwords`.
+    let singular = normalized.strip_suffix('s').unwrap_or(&normalized);
+    let any = |check: &dyn Fn(&str) -> bool| check(&normalized) || check(singular);
+
+    if any(&|n| SECRET_EXACT.contains(&n) || SECRET_SUFFIXES.iter().any(|s| n.ends_with(s))) {
+        Some(Category::Secret)
+    } else if any(&|n| PIVA_SUFFIXES.iter().any(|s| n.ends_with(s))) {
+        Some(Category::PartitaIva)
+    } else {
+        None
+    }
+}
+
+/// Extra findings implied by the field name, to merge with detector output.
+pub(crate) fn hint_findings(value: &str, hint: Option<Category>) -> Vec<Finding> {
+    let trimmed = value.trim();
+    // Byte offset of `trimmed` inside `value` (both are slices of the same buffer).
+    let start = value.len() - value.trim_start().len();
+    let span = start..start + trimmed.len();
+    match hint {
+        Some(Category::Secret) if !trimmed.is_empty() && !is_env_reference(trimmed) => {
+            vec![Finding::new(span, Category::Secret)]
+        }
+        Some(Category::PartitaIva) => {
+            // Optional `IT` prefix stays visible; only the 11 digits are redacted.
+            let digits_start = span.start + if trimmed.starts_with("IT") { 2 } else { 0 };
+            valid_partita_iva(value, digits_start..span.end)
+                .map(|s| vec![Finding::new(s, Category::PartitaIva)])
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_field_names() {
+        for name in [
+            "password",
+            "db_password",
+            "DB-PASSWORD",
+            "clientSecret",
+            "x-api-key",
+            "api_keys",
+            "aws_secret_access_key",
+            "privateKey",
+            "refresh_token",
+            "pwd",
+            "token",
+            "Authorization",
+        ] {
+            assert_eq!(field_hint(name), Some(Category::Secret), "{name}");
+        }
+    }
+
+    #[test]
+    fn innocent_field_names() {
+        for name in [
+            "primary_key",
+            "foreign_key",
+            "keyboard",
+            "max_tokens",
+            "token_count",
+            "secret_version",
+            "aws_access_key_id",
+            "user",
+            "passenger",
+            "vat_rate",
+            "email",
+        ] {
+            assert_eq!(field_hint(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn partita_iva_field_names() {
+        for name in [
+            "partita_iva",
+            "P.IVA",
+            "customer_vat",
+            "vatNumber",
+            "vat_id",
+        ] {
+            assert_eq!(field_hint(name), Some(Category::PartitaIva), "{name}");
+        }
+    }
+
+    #[test]
+    fn secret_hint_skips_empty_and_env_references() {
+        let s = Some(Category::Secret);
+        assert_eq!(
+            hint_findings(" hunter2 ", s),
+            vec![Finding::new(1..8, Category::Secret)]
+        );
+        assert!(hint_findings("   ", s).is_empty());
+        assert!(hint_findings("${DB_PASSWORD}", s).is_empty());
+        assert!(hint_findings("$DB_PASSWORD", s).is_empty());
+    }
+
+    #[test]
+    fn piva_hint_requires_valid_checksum() {
+        let p = Some(Category::PartitaIva);
+        assert_eq!(
+            hint_findings("01234567897", p),
+            vec![Finding::new(0..11, Category::PartitaIva)]
+        );
+        assert_eq!(
+            hint_findings("IT01234567897", p),
+            vec![Finding::new(2..13, Category::PartitaIva)]
+        );
+        assert!(hint_findings("01234567890", p).is_empty());
+        assert!(hint_findings("22", p).is_empty());
+    }
+}

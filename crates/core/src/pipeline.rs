@@ -42,6 +42,12 @@ impl Scrubber {
         self.vault.scrub(text, &findings)
     }
 
+    /// Replace exactly the given findings (e.g. after the user un-flagged
+    /// some false positives in the app, or with extra format-aware findings).
+    pub fn scrub_findings(&mut self, text: &str, findings: &[Finding]) -> Result<String> {
+        self.vault.scrub(text, findings)
+    }
+
     pub fn vault(&self) -> &Vault {
         &self.vault
     }
