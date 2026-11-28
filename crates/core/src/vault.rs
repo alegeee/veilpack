@@ -116,6 +116,15 @@ impl Vault {
         self.placeholders.is_empty()
     }
 
+    /// Forget every mapping now. Dropping each `Secret` zeroes its heap
+    /// buffer immediately, without waiting for the `Vault` itself to drop.
+    /// Numbering restarts from `_1`.
+    pub fn clear(&mut self) {
+        self.by_original.clear();
+        self.placeholders.clear();
+        self.counters.clear();
+    }
+
     /// Replace every finding in `input` with its placeholder.
     ///
     /// The same original value always gets the same placeholder, also across
@@ -148,20 +157,42 @@ impl Vault {
     /// in a single linear pass (Aho-Corasick). Unknown placeholders,
     /// e.g. `[EMAIL_99]` invented by an LLM, are left untouched.
     pub fn rehydrate(&self, text: &str) -> Result<String> {
+        Ok(self.rehydrator()?.rehydrate(text))
+    }
+
+    /// Build the placeholder matcher once, to rehydrate many lines/chunks.
+    ///
+    /// The `Rehydrator` borrows the vault (`'_`), so while it exists the vault
+    /// cannot be mutated: a cached matcher can never go stale. The compiler
+    /// enforces it:
+    ///
+    /// ```compile_fail
+    /// use veil_core::{Category, Finding, Vault};
+    /// let mut vault = Vault::new();
+    /// let rehydrator = vault.rehydrator().unwrap();
+    /// vault.scrub("a@x.io", &[Finding::new(0..6, Category::Email)]).unwrap(); // error[E0502]
+    /// rehydrator.rehydrate("[EMAIL_1]");
+    /// ```
+    pub fn rehydrator(&self) -> Result<Rehydrator<'_>> {
         if self.is_empty() {
-            return Ok(text.to_owned());
+            return Ok(Rehydrator {
+                matcher: None,
+                originals: Vec::new(),
+            });
         }
         let (patterns, originals): (Vec<&str>, Vec<&str>) = self
             .by_original
             .iter()
             .map(|(secret, &idx)| (self.placeholders[idx].as_str(), secret.0.as_str()))
             .unzip();
-
         // LeftmostLongest: at any position, prefer the longest placeholder.
         let matcher = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .build(&patterns)?;
-        Ok(matcher.replace_all(text, &originals))
+        Ok(Rehydrator {
+            matcher: Some(matcher),
+            originals,
+        })
     }
 
     /// Index of the placeholder for `original`, creating it if new.
@@ -181,6 +212,25 @@ impl Vault {
         self.by_original
             .insert(Secret(Zeroizing::new(original.to_owned())), idx);
         idx
+    }
+}
+
+/// Reusable rehydration matcher, borrowed from a `Vault` (see `Vault::rehydrator`).
+///
+/// `originals` are `&'v str` slices pointing INTO the vault's zeroized
+/// buffers: no copies of the secrets are made.
+pub struct Rehydrator<'v> {
+    matcher: Option<AhoCorasick>,
+    originals: Vec<&'v str>,
+}
+
+impl Rehydrator<'_> {
+    /// Single linear pass; unknown placeholders are left untouched.
+    pub fn rehydrate(&self, text: &str) -> String {
+        match &self.matcher {
+            Some(matcher) => matcher.replace_all(text, &self.originals),
+            None => text.to_owned(),
+        }
     }
 }
 
@@ -355,6 +405,42 @@ mod tests {
             vault.rehydrate("[EMAIL_10] [EMAIL_1]").unwrap(),
             "u9@x.io u0@x.io"
         );
+    }
+
+    #[test]
+    fn rehydrator_is_reusable_across_lines() {
+        let input = "a@x.io 10.0.0.9";
+        let mut vault = Vault::new();
+        vault
+            .scrub(
+                input,
+                &[
+                    find(input, "a@x.io", Category::Email),
+                    find(input, "10.0.0.9", Category::IpAddress),
+                ],
+            )
+            .unwrap();
+        let r = vault.rehydrator().unwrap();
+        let lines = ["[EMAIL_1]\n", "nothing\n", "[IP_1] [EMAIL_1]"];
+        let out: String = lines.iter().map(|l| r.rehydrate(l)).collect();
+        assert_eq!(out, "a@x.io\nnothing\n10.0.0.9 a@x.io");
+    }
+
+    #[test]
+    fn clear_forgets_everything_and_restarts_numbering() {
+        let input = "a@x.io";
+        let mut vault = Vault::new();
+        vault
+            .scrub(input, &[find(input, "a@x.io", Category::Email)])
+            .unwrap();
+        vault.clear();
+        assert!(vault.is_empty());
+        assert_eq!(vault.rehydrate("[EMAIL_1]").unwrap(), "[EMAIL_1]");
+        let other = "b@y.io";
+        let out = vault
+            .scrub(other, &[find(other, "b@y.io", Category::Email)])
+            .unwrap();
+        assert_eq!(out, "[EMAIL_1]");
     }
 
     #[test]

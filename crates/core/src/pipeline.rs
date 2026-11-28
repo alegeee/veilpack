@@ -51,6 +51,11 @@ impl Scrubber {
     pub fn vault(&self) -> &Vault {
         &self.vault
     }
+
+    /// Wipe the placeholder map now (Ctrl+C in the CLI, "Clear Vault" in the app).
+    pub fn clear_vault(&mut self) {
+        self.vault.clear();
+    }
 }
 
 #[cfg(test)]

@@ -15,5 +15,5 @@ pub use detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 pub use error::{Result, VeilError};
 pub use formats::{Format, scrub_stream};
 pub use pipeline::Scrubber;
-pub use vault::{Vault, resolve_overlaps};
+pub use vault::{Rehydrator, Vault, resolve_overlaps};
 pub use walker::{Walk, walk};
