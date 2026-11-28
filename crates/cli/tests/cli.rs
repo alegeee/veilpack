@@ -262,7 +262,12 @@ fn ctrl_c_wipes_the_vault_and_exits_130() {
             .unwrap()
             .success()
     );
+    // `Child::wait` closes the child's stdin before waiting: the EOF would
+    // race the SIGINT (main returns 0 vs handler exits 130). Keep our end
+    // open until the child has exited, so SIGINT is the only way out.
+    let stdin = child.stdin.take();
     let status = child.wait().unwrap();
+    drop(stdin);
     stderr.read_to_end(&mut seen).unwrap();
 
     assert_eq!(status.code(), Some(130));
