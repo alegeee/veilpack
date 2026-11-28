@@ -1,45 +1,13 @@
 //! Pattern-based detector: emails, IP addresses, URL credentials,
 //! well-known API key formats and `.env`-style secret assignments.
-//!
-//! Two-stage design for speed on large inputs:
-//! 1. a `RegexSet` scans the input once and reports *which* rules matched;
-//! 2. only those rules run `find_iter`/`captures_iter` to extract spans.
-//!
-//! Regexes only *fish for candidates*; precise checks (e.g. "is this a real
-//! IPv4 address?") are done in plain Rust by each rule's `Validator`.
+//! Built on the shared two-stage engine in `rules.rs`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
-// `::regex` = the external crate, not this module (which is also named `regex`).
-use ::regex::{Regex, RegexSet};
-
+use super::rules::{RuleSet, RuleSpec, char_after, char_before};
 use crate::detector::{Category, Detector, Finding};
 use crate::error::Result;
-
-/// Post-filter for a candidate span. Returns the (possibly refined) span to
-/// keep, or `None` to drop the candidate.
-///
-/// A plain function pointer (not a closure): `Copy + Send + Sync`, no heap.
-/// It returns a span instead of a `bool` because IPv6 candidates sometimes
-/// need trimming (e.g. a stray leading `:` in `addr:fe80::1`).
-type Validator = fn(input: &str, span: Range<usize>) -> Option<Range<usize>>;
-
-struct Rule {
-    category: Category,
-    regex: Regex,
-    /// `None` = whole match; `Some(n)` = only capture group `n`.
-    capture_group: Option<usize>,
-    validate: Option<Validator>,
-}
-
-/// Static description of a rule; compiled into a `Rule` by `RegexDetector::new`.
-struct RuleSpec {
-    category: Category,
-    pattern: &'static str,
-    capture_group: Option<usize>,
-    validate: Option<Validator>,
-}
 
 const RULES: &[RuleSpec] = &[
     // scheme://user:pass@host -> only `user:pass` is redacted, so the LLM
@@ -103,28 +71,14 @@ const RULES: &[RuleSpec] = &[
 
 /// Detector built from `RULES`. Compile once, reuse for every input.
 pub struct RegexDetector {
-    /// Pre-filter: one pass over the input tells which rules can match.
-    set: RegexSet,
-    /// Same order as `set`: index `i` in the set == `rules[i]`.
-    rules: Vec<Rule>,
+    rules: RuleSet,
 }
 
 impl RegexDetector {
-    /// Compiles all patterns. Fallible instead of panicking: no `expect()` in core.
     pub fn new() -> Result<Self> {
-        let set = RegexSet::new(RULES.iter().map(|spec| spec.pattern))?;
-        let rules = RULES
-            .iter()
-            .map(|spec| {
-                Ok(Rule {
-                    category: spec.category,
-                    regex: Regex::new(spec.pattern)?,
-                    capture_group: spec.capture_group,
-                    validate: spec.validate,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self { set, rules })
+        Ok(Self {
+            rules: RuleSet::new(RULES)?,
+        })
     }
 }
 
@@ -134,42 +88,11 @@ impl Detector for RegexDetector {
     }
 
     fn detect(&self, input: &str) -> Vec<Finding> {
-        let mut findings = Vec::new();
-        // Stage 1: most log lines contain nothing -> return after a single pass.
-        for idx in self.set.matches(input).iter() {
-            let rule = &self.rules[idx];
-            // Stage 2: extract spans only for rules that fired.
-            let spans: Vec<Range<usize>> = match rule.capture_group {
-                None => rule.regex.find_iter(input).map(|m| m.range()).collect(),
-                Some(group) => rule
-                    .regex
-                    .captures_iter(input)
-                    .filter_map(|caps| caps.get(group).map(|m| m.range()))
-                    .collect(),
-            };
-            for span in spans {
-                let kept = match rule.validate {
-                    Some(validate) => validate(input, span),
-                    None => Some(span),
-                };
-                if let Some(span) = kept {
-                    findings.push(Finding::new(span, rule.category));
-                }
-            }
-        }
-        findings
+        self.rules.detect(input)
     }
 }
 
 // ---------- validators ----------
-
-fn char_before(input: &str, pos: usize) -> Option<char> {
-    input.get(..pos)?.chars().next_back()
-}
-
-fn char_after(input: &str, pos: usize) -> Option<char> {
-    input.get(pos..)?.chars().next()
-}
 
 /// Drops values that are clearly not secrets:
 /// - only digits (`MAX_TOKENS=40960000`);

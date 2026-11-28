@@ -8,6 +8,6 @@ pub mod error;
 pub mod vault;
 
 pub use detector::{Category, Detector, Finding};
-pub use detectors::{EntropyDetector, RegexDetector};
+pub use detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 pub use error::{Result, VeilError};
 pub use vault::{Vault, resolve_overlaps};
