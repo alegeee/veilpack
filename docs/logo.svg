@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Ombra portata esterna per il Dock -->
+    <filter id="dockShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feOffset dx="0" dy="22" in="SourceAlpha" result="off"/>
+      <feGaussianBlur stdDeviation="24" in="off" result="blur"/>
+      <feColorMatrix type="matrix"
+        values="0 0 0 0 0
+                0 0 0 0 0
+                0 0 0 0 0
+                0 0 0 0.42 0" in="blur" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Ombra + leggero bagliore blu sotto la barra centrale -->
+    <filter id="pillShadow" x="-20%" y="-30%" width="140%" height="185%">
+      <feOffset dx="0" dy="20" in="SourceAlpha" result="off1"/>
+      <feGaussianBlur stdDeviation="16" in="off1" result="blur1"/>
+      <feColorMatrix type="matrix"
+        values="0 0 0 0 0
+                0 0 0 0 0
+                0 0 0 0 0
+                0 0 0 0.70 0" in="blur1" result="darkShadow"/>
+      <feOffset dx="0" dy="6" in="SourceAlpha" result="off2"/>
+      <feGaussianBlur stdDeviation="22" in="off2" result="blur2"/>
+      <feColorMatrix type="matrix"
+        values="0 0 0 0 0.298
+                0 0 0 0 0.553
+                0 0 0 0 0.965
+                0 0 0 0.36 0" in="blur2" result="blueGlow"/>
+      <feMerge>
+        <feMergeNode in="darkShadow"/>
+        <feMergeNode in="blueGlow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Cornice esterna in alluminio anodizzato scuro -->
+    <linearGradient id="bezelGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8A94A6"/>
+      <stop offset="18%" stop-color="#3B4252"/>
+      <stop offset="65%" stop-color="#1A1E26"/>
+      <stop offset="100%" stop-color="#2D3340"/>
+    </linearGradient>
+
+    <!-- Superficie interna vetro fumé / ardesia scura -->
+    <linearGradient id="faceGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222C3F"/>
+      <stop offset="45%" stop-color="#121620"/>
+      <stop offset="100%" stop-color="#080A0E"/>
+    </linearGradient>
+
+    <!-- Riflesso radiale morbido dall'alto -->
+    <radialGradient id="topSheen" cx="50%" cy="10%" r="72%">
+      <stop offset="0%" stop-color="#5B78A8" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#1C2433" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#080A0E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Bordo interno sottile -->
+    <linearGradient id="innerRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <!-- Righe di testo incise (argento satinato) -->
+    <linearGradient id="lineGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6B7382"/>
+      <stop offset="50%" stop-color="#8A93A4"/>
+      <stop offset="100%" stop-color="#59616E"/>
+    </linearGradient>
+
+    <!-- Pillola di redaction blu traslucida -->
+    <linearGradient id="pillGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6BA6FF"/>
+      <stop offset="45%" stop-color="#4C8DF6"/>
+      <stop offset="100%" stop-color="#2864D4"/>
+    </linearGradient>
+
+    <!-- Riflesso speculare superiore sulla pillola -->
+    <linearGradient id="pillSpecular" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Bordo luminoso della pillola -->
+    <linearGradient id="pillRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#B8D7FF" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#4C8DF6" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#9BC5FF" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Luce inferiore di rimbalzo dentro il vetro blu -->
+    <linearGradient id="pillBottomGlow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8EC0FF" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#8EC0FF" stop-opacity="0.35"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Corpo squircle HIG (margine 100 px per lato) -->
+  <g filter="url(#dockShadow)">
+    <!-- Cornice metallica esterna -->
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bezelGrad)"/>
+
+    <!-- Solco scuro tra cornice e vetro -->
+    <rect x="118" y="118" width="788" height="788" rx="168" fill="#090B0F"/>
+
+    <!-- Superficie principale -->
+    <rect x="124" y="124" width="776" height="776" rx="162" fill="url(#faceGrad)"/>
+    <rect x="124" y="124" width="776" height="776" rx="162" fill="url(#topSheen)"/>
+    <rect x="125.5" y="125.5" width="773" height="773" rx="160.5" fill="none" stroke="url(#innerRim)" stroke-width="3"/>
+  </g>
+
+  <!-- Riga superiore incisa -->
+  <g>
+    <rect x="302" y="322" width="420" height="24" rx="12" fill="#06080B"/>
+    <rect x="302" y="324" width="420" height="22" rx="11" fill="url(#lineGrad)" stroke="#141820" stroke-width="2"/>
+  </g>
+
+  <!-- Riga inferiore incisa -->
+  <g>
+    <rect x="302" y="676" width="420" height="24" rx="12" fill="#06080B"/>
+    <rect x="302" y="678" width="420" height="22" rx="11" fill="url(#lineGrad)" stroke="#141820" stroke-width="2"/>
+  </g>
+
+  <!-- Barra centrale di redaction in vetro blu -->
+  <g filter="url(#pillShadow)">
+    <rect x="262" y="440" width="500" height="144" rx="72" fill="url(#pillGrad)"/>
+    <!-- Riflesso lucido superiore -->
+    <rect x="280" y="446" width="464" height="62" rx="31" fill="url(#pillSpecular)"/>
+    <!-- Rimbalzo luminoso inferiore -->
+    <rect x="292" y="544" width="440" height="34" rx="17" fill="url(#pillBottomGlow)"/>
+    <!-- Bordo vetro nitido -->
+    <rect x="263.5" y="441.5" width="497" height="141" rx="70.5" fill="none" stroke="url(#pillRim)" stroke-width="3"/>
+  </g>
+</svg>

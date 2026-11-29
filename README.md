@@ -1,4 +1,4 @@
-# VeilPack
+# <img src="docs/logo.svg" width="52" align="middle" alt=""> VeilPack
 
 **Offline, reversible sanitizer for logs, JSON and CSV.** Hide secrets and
 personal data before you paste them into an LLM, then put the original values
