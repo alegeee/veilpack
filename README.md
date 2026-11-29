@@ -108,8 +108,11 @@ Placeholders in the answer are replaced with the original values. `quit`
 
 ## Performance
 
-Single-threaded, streaming: memory does not grow with the file size, only
-with the number of **distinct** sensitive values (the map must keep each one).
+Single-threaded, streaming line by line (plain text, NDJSON) or record by
+record (CSV): memory does not grow with the file size, only with the number
+of **distinct** sensitive values (the map must keep each one) and with the
+longest line. A `.json` document is validated as a whole, so it is read
+into memory in full.
 
 | Input (108 MB synthetic log, 1.3M lines) | Time | Peak RSS |
 |---|---|---|
@@ -126,6 +129,10 @@ Apple Silicon laptop, release build. Reproduce with
   and street addresses in free text are not detected.
 - Numbers under sensitive JSON fields are kept as numbers (not scrubbed).
 - Only UTF-8 input, except CSV cells, which fall back to Windows-1252.
+- No per-line size cap yet: a huge single line (e.g. a minified multi-MB
+  JSON dump with thousands of findings on one line) is processed in one go
+  and can use far more RAM than the file size. Split such files first,
+  e.g. `jq -c '.[]' dump.json > dump.ndjson`.
 
 ## VeilPack Desktop (Coming Soon)
 
