@@ -138,13 +138,11 @@ Apple Silicon laptop, release build. Reproduce with
 
 `veil-core` and the `veil` CLI are 100% open source (MIT / Apache-2.0) with no gated detectors or artificial limits.
 
-If you prefer a native GUI workflow, **VeilPack Desktop** wraps the same Rust engine in a lightweight offline app (`egui`):
+If you prefer a native GUI workflow, **VeilPack Desktop** wraps the same Rust engine in a lightweight offline app:
 
 - **Drag-and-drop & live preview:** Drop logs, JSON/NDJSON, or CSV files directly into the window; large files stream automatically with a sample preview and progress bar.
 - **Interactive false-positive toggles:** Untick any detected value (e.g. `version=10.2.0.1`) to leave it in clear across all occurrences before copying or saving.
 - **Split Scrub / Rehydrate tabs:** Keep the placeholder map strictly in RAM (`Zeroizing` buffers) and wipe it in one click.
-
-![VeilPack Desktop preview](docs/desktop-preview.gif)
 
 - **Pricing:** €19 one-time early bird — no subscription, no license server, no telemetry, 100% offline.
 - **Status:** Core app complete; finalizing Apple Developer ID signing and notarization for macOS first (Linux and Windows builds prioritized by waitlist demand).
