@@ -1,14 +1,18 @@
 //! The `Detector` contract: every detector (regex, entropy, EU/GDPR)
 //! plugs into the pipeline through this trait.
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Result, VeilError};
 
 /// What kind of sensitive data a finding is.
 ///
 /// The label is used to build placeholders such as `[EMAIL_1]`.
+/// `#[non_exhaustive]`: new categories can be added without a breaking change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Category {
     Email,
     IpAddress,
@@ -24,12 +28,46 @@ pub enum Category {
     CodiceFiscale,
     /// Italian VAT number.
     PartitaIva,
+    /// A user-defined rule from the config file (`[[custom_rules]]`).
+    /// Holds the rule name, which is also the placeholder label (`[TICKET_1]`).
+    /// Build it with `Category::custom`, which interns the name.
+    Custom(&'static str),
 }
 
+/// Labels of the built-in categories: a custom rule may not reuse them.
+pub const BUILTIN_LABELS: &[&str] = &[
+    "EMAIL",
+    "IP",
+    "URL_CREDENTIALS",
+    "API_KEY",
+    "SECRET",
+    "IBAN",
+    "CODICE_FISCALE",
+    "PARTITA_IVA",
+];
+
 impl Category {
+    /// A custom category named `name`. Each distinct name is leaked once per
+    /// process (a handful of bytes per config rule) so `Category` stays `Copy`;
+    /// building the same name again reuses the first allocation.
+    pub fn custom(name: &str) -> Self {
+        static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let mut names = NAMES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = names.get(name) {
+            return Category::Custom(existing);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(leaked);
+        Category::Custom(leaked)
+    }
+
     /// Uppercase label used inside placeholders.
     pub fn label(self) -> &'static str {
         match self {
+            Category::Custom(name) => name,
             Category::Email => "EMAIL",
             Category::IpAddress => "IP",
             Category::UrlCredentials => "URL_CREDENTIALS",
@@ -125,6 +163,21 @@ mod tests {
         labels.sort();
         labels.dedup();
         assert_eq!(labels.len(), all.len());
+        let mut builtin = BUILTIN_LABELS.to_vec();
+        builtin.sort();
+        assert_eq!(labels, builtin);
+    }
+
+    #[test]
+    fn custom_categories_are_interned_and_labelled_by_name() {
+        let a = Category::custom("TICKET");
+        let b = Category::custom(&String::from("TICKET"));
+        assert_eq!(a, b);
+        let (Category::Custom(x), Category::Custom(y)) = (a, b) else {
+            panic!("not custom");
+        };
+        assert!(std::ptr::eq(x, y)); // same leaked allocation
+        assert_eq!(a.label(), "TICKET");
     }
 
     #[test]

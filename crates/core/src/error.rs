@@ -45,6 +45,10 @@ pub enum VeilError {
     #[error("cancelled")]
     Cancelled,
 
+    /// The configuration file is invalid (syntax, unknown key, bad rule...).
+    #[error("invalid config: {0}")]
+    Config(String),
+
     /// Walking a directory failed (permissions, broken symlink...).
     #[error("directory walk failed: {0}")]
     Walk(#[from] ignore::Error),

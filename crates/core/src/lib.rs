@@ -2,6 +2,7 @@
 //!
 //! Pure logic only: no UI, no CLI, no network.
 
+pub mod config;
 pub mod detector;
 pub mod detectors;
 pub mod error;
@@ -10,10 +11,11 @@ pub mod pipeline;
 pub mod vault;
 pub mod walker;
 
-pub use detector::{Category, Detector, Finding};
+pub use config::{Allowlist, Config, CustomDetector, CustomRule};
+pub use detector::{BUILTIN_LABELS, Category, Detector, Finding};
 pub use detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 pub use error::{Result, VeilError};
-pub use formats::{Format, scrub_stream};
+pub use formats::{Format, scrub_stream, scrub_stream_with_spans};
 pub use pipeline::{Scrubber, ValueReport};
-pub use vault::{Rehydrator, Vault, resolve_overlaps};
+pub use vault::{Rehydrator, Replacement, Vault, resolve_overlaps};
 pub use walker::{Walk, walk};

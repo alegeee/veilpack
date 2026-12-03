@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::Result;
 use crate::pipeline::Scrubber;
+use crate::vault::Replacement;
 
 /// A concrete input format.
 ///
@@ -59,11 +60,26 @@ pub fn scrub_stream<R: BufRead, W: Write>(
             // A JSON document is validated as a whole, so it's read fully (1x its size).
             let mut doc = Zeroizing::new(String::new());
             reader.read_to_string(&mut doc)?;
-            writer.write_all(json::scrub_json(scrubber, &doc)?.as_bytes())?;
+            let out = json::scrub_json(scrubber, &doc)?;
+            let spans = scrubber.take_pending();
+            scrubber.emit(spans, 0);
+            writer.write_all(out.as_bytes())?;
             writer.flush()?;
             Ok(())
         }
     }
+}
+
+/// Like `scrub_stream`, also returning where every placeholder sits in the
+/// bytes written to `writer` (UTF-8 offsets from the start of the stream,
+/// CSV BOM included). Spans come out in output order.
+pub fn scrub_stream_with_spans<R: BufRead, W: Write>(
+    scrubber: &mut Scrubber,
+    format: Format,
+    reader: R,
+    writer: W,
+) -> Result<Vec<Replacement>> {
+    scrubber.recording_spans(|s| scrub_stream(s, format, reader, writer))
 }
 
 #[cfg(test)]

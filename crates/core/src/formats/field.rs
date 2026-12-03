@@ -86,13 +86,15 @@ pub(crate) enum Role {
     Value(Option<Category>),
 }
 
-/// Detector findings for `text`, adjusted for its role.
-pub(crate) fn findings_for(scrubber: &Scrubber, text: &str, role: Role) -> Vec<Finding> {
+/// Detector findings for `text`, adjusted for its role, plus literal
+/// placeholder tokens (those apply to keys and values alike).
+pub(crate) fn findings_for(scrubber: &mut Scrubber, text: &str, role: Role) -> Vec<Finding> {
     let mut findings = scrubber.detect(text);
     match role {
         Role::Key => findings.retain(|f| f.category != Category::Secret),
         Role::Value(hint) => findings.extend(hint_findings(text, hint)),
     }
+    findings.extend(scrubber.literal_findings(text));
     findings
 }
 

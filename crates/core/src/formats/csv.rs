@@ -13,18 +13,85 @@
 //! the output is equivalent CSV, not byte-identical. No data is altered.
 
 use std::borrow::Cow;
-use std::io::{BufRead, Cursor, Read, Write};
+use std::cell::RefCell;
+use std::io::{self, BufRead, Cursor, Read, Write};
 
 // `::csv` = the external crate, not this module (which is also named `csv`).
 use ::csv::{ByteRecord, ReaderBuilder, Terminator, WriterBuilder};
 use encoding_rs::WINDOWS_1252;
+use zeroize::Zeroizing;
 
 use super::field::{Role, field_hint, findings_for};
 use crate::detector::Category;
 use crate::error::{Result, VeilError};
 use crate::pipeline::Scrubber;
+use crate::vault::Replacement;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Passes bytes through to `inner`; while span recording is on, also keeps a
+/// copy of them, so the exact encoding the `csv` writer chose for a record
+/// (quotes, doubled `"`) can be read back. `RefCell`: the `csv` writer only
+/// lends its inner writer out by shared reference (`get_ref`).
+struct Tap<W> {
+    inner: W,
+    copy: Option<RefCell<Zeroizing<Vec<u8>>>>,
+}
+
+impl<W: Write> Write for Tap<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some(copy) = &self.copy {
+            copy.borrow_mut().extend_from_slice(&buf[..n]);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Move a cell's spans to their place in its encoded record.
+///
+/// `record` is the record exactly as written. With `QuoteStyle::Necessary` a
+/// field starting with `"` is always quoted (an unquoted one can't start with
+/// a quote), and quoting means: opening `"`, every inner `"` doubled, closing `"`.
+fn place_cell_spans(
+    record: &[u8],
+    cells: &[Cow<'_, str>],
+    cell_spans: Vec<(usize, Vec<Replacement>)>,
+    delimiter_len: usize,
+    base: usize,
+) -> Vec<Replacement> {
+    let mut placed = Vec::new();
+    let mut pos = 0;
+    let mut pending = cell_spans.into_iter().peekable();
+    for (col, cell) in cells.iter().enumerate() {
+        let quoted = record.get(pos) == Some(&b'"');
+        let quotes = |upto: usize| {
+            cell.as_bytes()[..upto]
+                .iter()
+                .filter(|&&b| b == b'"')
+                .count()
+        };
+        if pending.peek().is_some_and(|(c, _)| *c == col) {
+            let (_, spans) = pending.next().unwrap_or_default();
+            for mut r in spans {
+                let shift = |at: usize| if quoted { at + 1 + quotes(at) } else { at };
+                r.span = base + pos + shift(r.span.start)..base + pos + shift(r.span.end);
+                placed.push(r);
+            }
+        }
+        let encoded_len = if quoted {
+            cell.len() + 2 + quotes(cell.len())
+        } else {
+            cell.len()
+        };
+        pos += encoded_len + delimiter_len;
+    }
+    placed
+}
 
 /// Pick the delimiter that appears most often OUTSIDE quotes in the first
 /// line: `"Note, dettagli";Email;CF` has a comma, but only `;` separates.
@@ -78,10 +145,13 @@ pub fn scrub_csv<R: BufRead, W: Write>(
     if first.is_empty() {
         return Ok(());
     }
+    let mut written = 0;
     if first.starts_with(BOM) {
         writer.write_all(BOM)?;
+        written += BOM.len();
         first.drain(..BOM.len());
     }
+    let recording = scrubber.is_recording();
     let delimiter = detect_delimiter(&first);
     let terminator = if first.ends_with(b"\r\n") {
         Terminator::CRLF
@@ -98,7 +168,10 @@ pub fn scrub_csv<R: BufRead, W: Write>(
         .delimiter(delimiter)
         .terminator(terminator)
         .flexible(true)
-        .from_writer(writer);
+        .from_writer(Tap {
+            inner: writer,
+            copy: recording.then(Default::default),
+        });
 
     // Hints are computed once from the header, then looked up by column index.
     let mut hints: Vec<Option<Category>> = Vec::new();
@@ -110,6 +183,8 @@ pub fn scrub_csv<R: BufRead, W: Write>(
         // `Cow`: clean UTF-8 cells are borrowed from `record`; only decoded or
         // scrubbed cells allocate.
         let mut cells: Vec<Cow<'_, str>> = Vec::with_capacity(record.len());
+        // (column, spans relative to the cell), only while recording.
+        let mut cell_spans: Vec<(usize, Vec<Replacement>)> = Vec::new();
         for (col, raw) in record.iter().enumerate() {
             let cell = decode_cell(raw)?;
             let role = if is_header {
@@ -122,11 +197,27 @@ pub fn scrub_csv<R: BufRead, W: Write>(
             cells.push(if findings.is_empty() {
                 cell
             } else {
-                Cow::Owned(scrubber.scrub_findings(&cell, &findings)?)
+                let scrubbed = scrubber.scrub_findings(&cell, &findings)?;
+                let spans = scrubber.take_pending();
+                if !spans.is_empty() {
+                    cell_spans.push((col, spans));
+                }
+                Cow::Owned(scrubbed)
             });
         }
         csv_out.write_record(cells.iter().map(|c| c.as_bytes()))?;
         is_header = false;
+        if recording {
+            // Push the record through so the tap holds exactly its bytes.
+            csv_out.flush()?;
+            if let Some(copy) = &csv_out.get_ref().copy {
+                let mut bytes = copy.borrow_mut();
+                let spans = place_cell_spans(&bytes, &cells, cell_spans, 1, written);
+                scrubber.emit(spans, 0);
+                written += bytes.len();
+                bytes.clear();
+            }
+        }
     }
     csv_out.flush()?;
     Ok(())

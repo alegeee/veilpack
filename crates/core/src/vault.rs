@@ -4,11 +4,18 @@
 //! (`[EMAIL_1]`, `[IBAN_2]`, ...) and remembers the mapping in RAM only.
 //! `rehydrate` puts the original values back into (for example) an LLM reply.
 //! Every original value is wiped from memory when the `Vault` is dropped.
+//!
+//! Literal placeholders: if the INPUT already contains text shaped like a
+//! placeholder (`[EMAIL_1]`), rehydration could not tell it apart from ours.
+//! So such a token either *reserves* its number (the counter skips it), or,
+//! if that number was already handed out, is itself scrubbed to a fresh
+//! placeholder. Either way every `[LABEL_N]` in the output maps back exactly.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use zeroize::Zeroizing;
@@ -59,6 +66,8 @@ impl Borrow<str> for Secret {
 /// The match is exhaustive on purpose: adding a `Category` forces a decision here.
 fn priority(category: Category) -> u8 {
     match category {
+        // Explicit user rules win ties against every built-in heuristic.
+        Category::Custom(_) => 6,
         Category::Iban | Category::CodiceFiscale | Category::PartitaIva => 5,
         Category::UrlCredentials => 4,
         Category::ApiKey => 3,
@@ -98,10 +107,70 @@ pub fn resolve_overlaps(findings: &[Finding]) -> Vec<Finding> {
     kept.into_values().collect()
 }
 
+/// One replacement made by a scrub: where its placeholder sits in the OUTPUT.
+///
+/// `span` is a half-open byte range (UTF-8) into the text that was produced:
+/// the returned `String` for `Scrubber::scrub_with_spans`, the whole stream
+/// written for `scrub_stream_with_spans`. Never holds the original value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub span: Range<usize>,
+    pub category: Category,
+    pub placeholder: String,
+}
+
+/// `[LABEL_N]` -> `(LABEL, N)`: an upper-case label (`A-Z`, digits, `_`,
+/// starting with a letter) and a number without leading zeros.
+fn parse_placeholder(token: &str) -> Option<(&str, usize)> {
+    let inner = token.strip_prefix('[')?.strip_suffix(']')?;
+    let (label, number) = inner.rsplit_once('_')?;
+    let label_ok = label.starts_with(|c: char| c.is_ascii_uppercase())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let number_ok = !number.is_empty()
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit());
+    if !(label_ok && number_ok) {
+        return None;
+    }
+    Some((label, number.parse().ok()?))
+}
+
+/// Byte ranges of every placeholder-shaped token (`[LABEL_N]`) in `text`.
+/// Linear: each `[` starts at most one scan up to the next non-label byte.
+fn placeholder_tokens(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while let Some(offset) = bytes[i..].iter().position(|&b| b == b'[') {
+        let start = i + offset;
+        let mut end = start + 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_uppercase()
+                || bytes[end].is_ascii_digit()
+                || bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        if end < bytes.len()
+            && bytes[end] == b']'
+            && parse_placeholder(&text[start..=end]).is_some()
+        {
+            tokens.push(start..end + 1);
+        }
+        // Restart right after `[` or at the byte that stopped the scan (it may be a new `[`).
+        i = end.max(start + 1);
+    }
+    tokens
+}
+
 /// See `Vault::checkpoint`.
 pub(crate) struct Checkpoint {
     len: usize,
     counters: HashMap<Category, usize>,
+    reserved: HashSet<String>,
+    counts: HashMap<Category, usize>,
 }
 
 /// In-memory, bidirectional map between original values and placeholders.
@@ -111,8 +180,13 @@ pub struct Vault {
     by_original: HashMap<Secret, usize>,
     /// index -> placeholder text, e.g. `"[EMAIL_1]"`. Not sensitive.
     placeholders: Vec<String>,
-    /// Next number to hand out, per category.
+    /// Last number handed out (or skipped), per category.
     counters: HashMap<Category, usize>,
+    /// Placeholder-shaped tokens found literally in the input before their
+    /// number was handed out: never assigned to a real value. Not sensitive.
+    reserved: HashSet<String>,
+    /// Replacements made, per category (occurrences, not distinct values).
+    counts: HashMap<Category, usize>,
 }
 
 impl Vault {
@@ -142,6 +216,8 @@ impl Vault {
         Checkpoint {
             len: self.placeholders.len(),
             counters: self.counters.clone(),
+            reserved: self.reserved.clone(),
+            counts: self.counts.clone(),
         }
     }
 
@@ -152,6 +228,8 @@ impl Vault {
         self.by_original.retain(|_, idx| *idx < checkpoint.len);
         self.placeholders.truncate(checkpoint.len);
         self.counters = checkpoint.counters;
+        self.reserved = checkpoint.reserved;
+        self.counts = checkpoint.counts;
     }
 
     /// Forget every mapping now. Dropping each `Secret` zeroes its heap
@@ -161,6 +239,57 @@ impl Vault {
         self.by_original.clear();
         self.placeholders.clear();
         self.counters.clear();
+        self.reserved.clear();
+        self.counts.clear();
+    }
+
+    /// Replacements made so far, per category, most frequent first (ties by
+    /// label). Reset by `clear`; undone with the entries of a rolled-back job.
+    pub fn counts(&self) -> Vec<(Category, usize)> {
+        let mut counts: Vec<(Category, usize)> =
+            self.counts.iter().map(|(&c, &n)| (c, n)).collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label().cmp(b.0.label())));
+        counts
+    }
+
+    /// Handle placeholder-shaped tokens that appear literally in `text`.
+    ///
+    /// A token whose number is still free is reserved, so no real value will
+    /// ever get it. A token already handed out is returned as a finding of
+    /// its category: scrubbing it gives it a fresh placeholder, so the output
+    /// stays unambiguous and `rehydrate` restores the literal text.
+    pub(crate) fn literal_findings(&mut self, text: &str) -> Vec<Finding> {
+        if !text.contains('[') {
+            return Vec::new(); // fast path: almost every line
+        }
+        let mut findings = Vec::new();
+        for span in placeholder_tokens(text) {
+            let token = &text[span.clone()];
+            match self.assigned_category(token) {
+                Some(category) => findings.push(Finding::new(span, category)),
+                None => {
+                    self.reserved.insert(token.to_owned());
+                }
+            }
+        }
+        findings
+    }
+
+    /// Whether `text` is one of the placeholders handed out so far.
+    pub(crate) fn is_assigned(&self, text: &str) -> bool {
+        self.assigned_category(text).is_some()
+    }
+
+    /// Category of `token` if the vault has handed it out as a placeholder.
+    fn assigned_category(&self, token: &str) -> Option<Category> {
+        let (label, number) = parse_placeholder(token)?;
+        if self.reserved.contains(token) {
+            return None;
+        }
+        self.counters
+            .iter()
+            .find(|(category, last)| category.label() == label && number <= **last)
+            .map(|(&category, _)| category)
     }
 
     /// Replace every finding in `input` with its placeholder.
@@ -169,6 +298,17 @@ impl Vault {
     /// multiple calls (useful when a big file is scrubbed in chunks).
     /// If any span is invalid, returns an error and leaves the vault unchanged.
     pub fn scrub(&mut self, input: &str, findings: &[Finding]) -> Result<String> {
+        self.scrub_with_spans(input, findings, None)
+    }
+
+    /// Like `scrub`; when `spans` is given, also appends one `Replacement` per
+    /// placeholder written, with byte offsets into the returned `String`.
+    pub fn scrub_with_spans(
+        &mut self,
+        input: &str,
+        findings: &[Finding],
+        mut spans: Option<&mut Vec<Replacement>>,
+    ) -> Result<String> {
         let resolved = resolve_overlaps(findings);
 
         // Validate every span first, so a failure can't leave a half-filled vault.
@@ -184,7 +324,16 @@ impl Vault {
             // boundaries, and `cursor` is a previous (validated) span end.
             out.push_str(&input[cursor..finding.span.start]);
             let idx = self.index_for(original, finding.category);
-            out.push_str(&self.placeholders[idx]);
+            let placeholder = &self.placeholders[idx];
+            if let Some(spans) = spans.as_deref_mut() {
+                spans.push(Replacement {
+                    span: out.len()..out.len() + placeholder.len(),
+                    category: finding.category,
+                    placeholder: placeholder.clone(),
+                });
+            }
+            out.push_str(placeholder);
+            *self.counts.entry(finding.category).or_insert(0) += 1;
             cursor = finding.span.end;
         }
         out.push_str(&input[cursor..]);
@@ -241,10 +390,16 @@ impl Vault {
             return idx;
         }
         let counter = self.counters.entry(category).or_insert(0);
-        *counter += 1;
+        // Skip numbers that appeared literally in the input (see module docs).
+        let placeholder = loop {
+            *counter += 1;
+            let candidate = format!("[{}_{}]", category.label(), counter);
+            if !self.reserved.contains(&candidate) {
+                break candidate;
+            }
+        };
         let idx = self.placeholders.len();
-        self.placeholders
-            .push(format!("[{}_{}]", category.label(), counter));
+        self.placeholders.push(placeholder);
         // `to_owned()` allocates exactly `len` bytes and the string never grows
         // afterwards, so no stale, un-zeroed copy is left behind by a realloc.
         self.by_original.insert(Secret::new(original), idx);
