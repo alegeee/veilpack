@@ -1,14 +1,18 @@
 //! The `Detector` contract: every detector (regex, entropy, EU/GDPR)
 //! plugs into the pipeline through this trait.
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Result, VeilError};
 
 /// What kind of sensitive data a finding is.
 ///
 /// The label is used to build placeholders such as `[EMAIL_1]`.
+/// `#[non_exhaustive]`: new categories can be added without a breaking change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Category {
     Email,
     IpAddress,
@@ -24,12 +28,80 @@ pub enum Category {
     CodiceFiscale,
     /// Italian VAT number.
     PartitaIva,
+    /// A user-defined rule from the config file (`[[custom_rules]]`).
+    /// Holds the rule name, which is also the placeholder label (`[TICKET_1]`).
+    /// Only `Category::custom` can build one, so its label is always valid
+    /// and never one of `BUILTIN_LABELS`.
+    Custom(CustomLabel),
+}
+
+/// Validated label of a `Category::Custom`. The field is private: the only
+/// way to get one is `Category::custom`, which rejects built-in labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CustomLabel(&'static str);
+
+impl CustomLabel {
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Labels of the built-in categories: a custom rule may not reuse them.
+pub const BUILTIN_LABELS: &[&str] = &[
+    "EMAIL",
+    "IP",
+    "URL_CREDENTIALS",
+    "API_KEY",
+    "SECRET",
+    "IBAN",
+    "CODICE_FISCALE",
+    "PARTITA_IVA",
+];
+
+/// Why `name` can't be a custom label, if it can't.
+pub(crate) fn custom_label_error(name: &str) -> Option<&'static str> {
+    let well_formed = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !well_formed {
+        Some("name must match ^[A-Z][A-Z0-9_]*$")
+    } else if BUILTIN_LABELS.contains(&name) {
+        Some("name is a built-in category")
+    } else {
+        None
+    }
 }
 
 impl Category {
+    /// A custom category named `name`: `A-Z`, digits and `_`, starting with a
+    /// letter, and not a built-in label (so `[EMAIL_1]` can only ever be an
+    /// e-mail). Each distinct name is leaked once per process (a handful of
+    /// bytes per config rule) so `Category` stays `Copy`; building the same
+    /// name again reuses the first allocation.
+    pub fn custom(name: &str) -> Result<Self> {
+        if let Some(reason) = custom_label_error(name) {
+            return Err(VeilError::Config(format!(
+                "custom category {name:?}: {reason}"
+            )));
+        }
+        static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let mut names = NAMES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = names.get(name) {
+            return Ok(Category::Custom(CustomLabel(existing)));
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(leaked);
+        Ok(Category::Custom(CustomLabel(leaked)))
+    }
+
     /// Uppercase label used inside placeholders.
     pub fn label(self) -> &'static str {
         match self {
+            Category::Custom(name) => name.as_str(),
             Category::Email => "EMAIL",
             Category::IpAddress => "IP",
             Category::UrlCredentials => "URL_CREDENTIALS",
@@ -125,6 +197,32 @@ mod tests {
         labels.sort();
         labels.dedup();
         assert_eq!(labels.len(), all.len());
+        let mut builtin = BUILTIN_LABELS.to_vec();
+        builtin.sort();
+        assert_eq!(labels, builtin);
+    }
+
+    #[test]
+    fn custom_categories_are_interned_and_labelled_by_name() {
+        let a = Category::custom("TICKET").unwrap();
+        let b = Category::custom(&String::from("TICKET")).unwrap();
+        assert_eq!(a, b);
+        let (Category::Custom(x), Category::Custom(y)) = (a, b) else {
+            panic!("not custom");
+        };
+        assert!(std::ptr::eq(x.as_str(), y.as_str())); // same leaked allocation
+        assert_eq!(a.label(), "TICKET");
+    }
+
+    #[test]
+    fn custom_categories_cannot_reuse_a_builtin_label() {
+        for label in BUILTIN_LABELS {
+            let err = Category::custom(label).unwrap_err().to_string();
+            assert!(err.contains("built-in"), "{err}");
+        }
+        for bad in ["", "ticket", "1A", "A-B", "[A]"] {
+            assert!(Category::custom(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

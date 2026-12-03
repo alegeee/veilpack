@@ -106,6 +106,46 @@ paste the text, then a line with only `.`:
 Placeholders in the answer are replaced with the original values. `quit`
 (or Ctrl+C) wipes the map from memory.
 
+If the input already contains text shaped like a placeholder (say, a log
+that mentions `[EMAIL_1]`), that number is never given to a real value, or
+the literal text gets its own placeholder: rehydration always gives back the
+exact input.
+
+### Summary line
+
+```console
+$ veil scrub app.log -o app.clean.log --summary
+veil: masked 12 items (5 EMAIL, 4 IP, 3 API_KEY)
+```
+
+The line goes to stderr, so stdout stays clean for pipes.
+
+## Configuration
+
+An optional TOML file adds an allowlist and your own detection rules:
+
+```toml
+[allowlist]
+values   = ["127.0.0.1"]      # exact values
+prefixes = ["10.0."]          # values starting with this
+domains  = ["example.com"]    # example.com, api.example.com, bob@example.com
+
+[[custom_rules]]
+name    = "TICKET"            # placeholder label: [TICKET_1]
+pattern = 'JIRA-\d+'          # Rust regex syntax (linear time)
+```
+
+```console
+$ veil scrub app.log --config .veil.toml
+veil: using config .veil.toml (3 allowlist entries, 1 custom rules)
+```
+
+`veil` loads a config only from `--config <PATH>` or from
+`~/.config/veil/config.toml` (skip it with `--no-config`), and always says so
+on stderr. A `.veil.toml` in the current folder is **never** picked up on its
+own: a cloned repository can't quietly allowlist your secrets. Unknown keys,
+empty allowlist entries and invalid patterns are errors, not warnings.
+
 ## Performance
 
 Single-threaded, streaming line by line (plain text, NDJSON) or record by

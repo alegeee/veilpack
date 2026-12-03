@@ -5,8 +5,24 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// `veil` with HOME pointing at an empty folder, so the developer's own
+/// ~/.config/veil/config.toml can never change a test's outcome.
+fn veil_cmd() -> Command {
+    veil_cmd_home(&std::env::temp_dir().join("veil-cli-tests-empty-home"))
+}
+
+fn veil_cmd_home(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_veil"));
+    cmd.env("HOME", home).env("USERPROFILE", home);
+    cmd
+}
+
 fn veil(args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_veil"))
+    run_with_stdin(veil_cmd(), args, stdin)
+}
+
+fn run_with_stdin(mut cmd: Command, args: &[&str], stdin: &str) -> Output {
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -163,7 +179,7 @@ fn session_errors_do_not_end_the_session() {
 // ---------- path identity (case, symlinks, relative paths, hard links) ----------
 
 fn veil_in(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_veil"))
+    veil_cmd()
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())
@@ -236,7 +252,7 @@ fn ctrl_c_wipes_the_vault_and_exits_130() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("a.log");
     fs::write(&log, "a@x.io\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_veil"))
+    let mut child = veil_cmd()
         .args(["session", path_str(&log)])
         .stdin(Stdio::piped()) // kept open: the prompt waits on read_line
         .stdout(Stdio::null())
@@ -272,4 +288,110 @@ fn ctrl_c_wipes_the_vault_and_exits_130() {
 
     assert_eq!(status.code(), Some(130));
     assert!(String::from_utf8_lossy(&seen).contains("interrupted: map wiped from memory"));
+}
+
+// ---------- --summary and config (v0.2.0) ----------
+
+#[test]
+fn summary_is_one_stderr_line_and_stdout_stays_clean() {
+    let input = "a@x.io b@y.io a@x.io 10.0.0.1\n";
+    let plain = veil(&["scrub"], input);
+    let with = veil(&["scrub", "--summary"], input);
+    assert!(with.status.success());
+    assert_eq!(stdout(&with), stdout(&plain));
+    assert_eq!(stderr(&with), "veil: masked 4 items (3 EMAIL, 1 IP)\n");
+    assert_eq!(
+        stderr(&veil(&["scrub", "--summary"], "nothing\n")),
+        "veil: masked 0 items\n"
+    );
+}
+
+const CONFIG: &str = "[allowlist]\nvalues = [\"10.0.0.1\"]\n\
+                      [[custom_rules]]\nname = \"TICKET\"\npattern = 'JIRA-\\d+'\n";
+
+#[test]
+fn a_veil_toml_in_the_current_folder_is_never_loaded_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".veil.toml"), CONFIG).unwrap();
+    let out = run_with_stdin(
+        {
+            let mut c = veil_cmd();
+            c.current_dir(dir.path());
+            c
+        },
+        &["scrub"],
+        "10.0.0.1 JIRA-7\n",
+    );
+    assert_eq!(stdout(&out), "[IP_1] JIRA-7\n");
+    assert!(!stderr(&out).contains("using config"));
+}
+
+#[test]
+fn explicit_config_is_applied_and_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("rules.toml");
+    fs::write(&cfg, CONFIG).unwrap();
+    let out = veil(
+        &["scrub", "--config", path_str(&cfg), "--summary"],
+        "10.0.0.1 10.0.0.2 JIRA-7\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "10.0.0.1 [IP_1] [TICKET_1]\n");
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "veil: using config {} (1 allowlist entries, 1 custom rules)",
+            cfg.display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("veil: masked 2 items (1 IP, 1 TICKET)\n"),
+        "{err}"
+    );
+}
+
+#[test]
+fn user_config_is_loaded_unless_no_config() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config").join("veil");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.toml"), CONFIG).unwrap();
+
+    let loaded = run_with_stdin(veil_cmd_home(home.path()), &["scrub"], "10.0.0.1\n");
+    assert_eq!(stdout(&loaded), "10.0.0.1\n");
+    assert!(stderr(&loaded).contains("veil: using config"));
+
+    let skipped = run_with_stdin(
+        veil_cmd_home(home.path()),
+        &["scrub", "--no-config"],
+        "10.0.0.1\n",
+    );
+    assert_eq!(stdout(&skipped), "[IP_1]\n");
+    assert!(!stderr(&skipped).contains("using config"));
+}
+
+#[test]
+fn a_bad_config_fails_closed_with_a_readable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("bad.toml");
+    fs::write(&cfg, "[[custom_rules]]\nname = \"T\"\npattern = 'a(b'\n").unwrap();
+    let out = veil(&["scrub", "--config", path_str(&cfg)], "a@x.io\n");
+    assert!(!out.status.success());
+    assert_eq!(stdout(&out), ""); // nothing scrubbed with a half-applied config
+    assert!(
+        stderr(&out).contains("invalid config: custom rule T: "),
+        "{}",
+        stderr(&out)
+    );
+
+    let missing = veil(
+        &["scrub", "--config", "/definitely/not/here.toml"],
+        "a@x.io\n",
+    );
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("cannot read config"));
+
+    let both = veil(&["scrub", "--config", path_str(&cfg), "--no-config"], "");
+    assert!(!both.status.success());
 }

@@ -57,12 +57,16 @@ pub fn run(
     path: Option<&Path>,
     output: Option<&Path>,
     format: Option<Format>,
+    summary: bool,
 ) -> CliResult<()> {
     if path.is_some_and(|p| p == Path::new("-")) {
         return Err("a session reads commands from stdin: pass a file or folder, not `-`".into());
     }
     if path.is_some() {
         scrub_target(&mut lock(shared), path, output, format)?;
+        if summary {
+            eprintln!("{}", crate::summary_line(&lock(shared)));
+        }
     }
     eprintln!(
         "\nveil session: {} value(s) hidden. The map exists only in this process's RAM.\n{HELP}",

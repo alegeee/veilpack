@@ -15,10 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::Zeroizing;
 
+use crate::config::{Allowlist, Config, CustomDetector};
 use crate::detector::{Category, Detector, Finding};
 use crate::detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 use crate::error::{Result, VeilError};
-use crate::vault::{Secret, Vault, resolve_overlaps};
+use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
 
 /// One distinct sensitive value seen during a job.
 pub struct ValueReport {
@@ -75,6 +76,14 @@ pub struct Scrubber {
     /// Cooperative cancellation: formats poll it once per unit (line, JSON
     /// string, CSV record) through `check_cancelled`.
     cancel: Option<Arc<AtomicBool>>,
+    /// Values from the config file that always stay in clear.
+    allowlist: Allowlist,
+    /// Span recording, on only inside `scrub_with_spans` /
+    /// `scrub_stream_with_spans`. `pending`: spans of the last scrubbed unit,
+    /// relative to that unit's output; `emitted`: spans already placed in the
+    /// output stream by a format.
+    pending: Option<Vec<Replacement>>,
+    emitted: Option<Vec<Replacement>>,
 }
 
 impl Scrubber {
@@ -85,7 +94,27 @@ impl Scrubber {
             ignored: HashSet::new(),
             recorder: None,
             cancel: None,
+            allowlist: Allowlist::default(),
+            pending: None,
+            emitted: None,
         }
+    }
+
+    /// Default detectors plus the config's custom rules and allowlist.
+    pub fn from_config(config: &Config) -> Result<Self> {
+        let mut scrubber = Self::with_default_detectors()?;
+        let custom = CustomDetector::new(&config.custom_rules)?;
+        if !custom.is_empty() {
+            scrubber.detectors.push(Box::new(custom));
+        }
+        scrubber.allowlist = config.allowlist.clone();
+        Ok(scrubber)
+    }
+
+    /// Replacements made so far, per category, most frequent first
+    /// (for summaries such as `veil --summary`).
+    pub fn counts(&self) -> Vec<(Category, usize)> {
+        self.vault.counts()
     }
 
     /// Share a flag that stops any running job when set to `true`: the job
@@ -121,8 +150,68 @@ impl Scrubber {
     /// Detect and replace in one step. Placeholders stay consistent
     /// across calls because the same `Vault` is reused.
     pub fn scrub(&mut self, text: &str) -> Result<String> {
-        let findings = self.detect(text);
+        let mut findings = self.literal_findings(text);
+        findings.extend(self.detect(text));
         self.scrub_findings(text, &findings)
+    }
+
+    /// Like `scrub`, also returning where each placeholder sits in the output
+    /// (byte offsets into the returned `String`).
+    pub fn scrub_with_spans(&mut self, text: &str) -> Result<(String, Vec<Replacement>)> {
+        self.pending = Some(Vec::new());
+        let result = self.scrub(text);
+        let spans = self.pending.take().unwrap_or_default();
+        result.map(|out| (out, spans))
+    }
+
+    /// Findings for placeholder-shaped tokens already in the input, which
+    /// must be scrubbed so they can't be confused with ours (see `vault`).
+    /// Formats add these to every unit, whatever its role.
+    pub(crate) fn literal_findings(&mut self, text: &str) -> Vec<Finding> {
+        self.vault.literal_findings(text)
+    }
+
+    /// Run `run` with span recording on; returns the spans the formats emitted.
+    pub(crate) fn recording_spans(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Vec<Replacement>> {
+        self.pending = Some(Vec::new());
+        self.emitted = Some(Vec::new());
+        let result = run(self);
+        self.pending = None;
+        let spans = self.emitted.take().unwrap_or_default();
+        result.map(|()| spans)
+    }
+
+    /// Spans of the last scrubbed unit (empty when not recording).
+    pub(crate) fn take_pending(&mut self) -> Vec<Replacement> {
+        self.pending
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Replace the pending spans (a format re-based them onto its own output).
+    pub(crate) fn put_pending(&mut self, spans: Vec<Replacement>) {
+        if let Some(pending) = self.pending.as_mut() {
+            *pending = spans;
+        }
+    }
+
+    /// Whether span recording is on: formats skip the offset bookkeeping otherwise.
+    pub(crate) fn is_recording(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Place a unit's spans in the output stream, `base` bytes from its start.
+    pub(crate) fn emit(&mut self, spans: Vec<Replacement>, base: usize) {
+        if let Some(emitted) = self.emitted.as_mut() {
+            emitted.extend(spans.into_iter().map(|mut r| {
+                r.span = r.span.start + base..r.span.end + base;
+                r
+            }));
+        }
     }
 
     /// Replace the given findings, except values on the ignore list.
@@ -134,13 +223,18 @@ impl Scrubber {
         let mut seen = Vec::with_capacity(resolved.len());
         for finding in resolved {
             let original = finding.text(text)?;
-            let ignored = self.ignored.contains(original);
+            // A literal copy of one of our placeholders is never left in clear:
+            // the output would become ambiguous (see `vault`).
+            let ignored = !self.vault.is_assigned(original)
+                && (self.ignored.contains(original) || self.allowlist.allows(original));
             seen.push((original, finding.category, ignored));
             if !ignored {
                 kept.push(finding);
             }
         }
-        let out = self.vault.scrub(text, &kept)?;
+        let out = self
+            .vault
+            .scrub_with_spans(text, &kept, self.pending.as_mut())?;
         // Disjoint field borrows: `recorder` mutably, `vault` immutably.
         if let Some(recorder) = self.recorder.as_mut() {
             for (original, category, ignored) in seen {

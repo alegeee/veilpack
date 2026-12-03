@@ -22,6 +22,7 @@ use super::field::{Role, field_hint, findings_for};
 use crate::detector::Category;
 use crate::error::Result;
 use crate::pipeline::Scrubber;
+use crate::vault::Replacement;
 
 /// Where the scanner is, and what the current field name implies.
 /// Only the *hint* is stored, never the key text: no `String` allocations.
@@ -61,11 +62,15 @@ fn string_end(bytes: &[u8], open: usize) -> usize {
 }
 
 /// Scrub a whole JSON document held in memory.
+///
+/// When the scrubber records spans, they are left pending, relative to the
+/// returned document.
 pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
     serde_json::from_str::<IgnoredAny>(doc)?;
 
     let bytes = doc.as_bytes();
     let mut out = String::with_capacity(doc.len());
+    let mut spans: Vec<Replacement> = Vec::new();
     let mut stack: Vec<Scope> = Vec::new();
     let mut copied = 0; // everything before `copied` is already in `out`
     let mut i = 0;
@@ -87,8 +92,13 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
                     }
                     _ => Role::Value(value_hint(&stack)),
                 };
-                if let Some(new) = scrub_string(scrubber, quoted, role)? {
+                if let Some((new, local)) = scrub_string(scrubber, quoted, role)? {
                     out.push_str(&doc[copied..i]);
+                    let base = out.len();
+                    spans.extend(local.into_iter().map(|mut r| {
+                        r.span = r.span.start + base..r.span.end + base;
+                        r
+                    }));
                     out.push_str(&new);
                     copied = end;
                 }
@@ -126,6 +136,7 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
         i += 1;
     }
     out.push_str(&doc[copied..]);
+    scrubber.put_pending(spans);
     Ok(out)
 }
 
@@ -137,6 +148,7 @@ pub fn scrub_ndjson<R: BufRead, W: Write>(
     mut writer: W,
 ) -> Result<()> {
     let mut line = Zeroizing::new(String::with_capacity(64 * 1024));
+    let mut written = 0;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -144,9 +156,14 @@ pub fn scrub_ndjson<R: BufRead, W: Write>(
         }
         if line.trim().is_empty() {
             writer.write_all(line.as_bytes())?;
+            written += line.len();
         } else {
             // Trailing `\n`/`\r\n` is JSON whitespace: copied verbatim by the scanner.
-            writer.write_all(scrub_json(scrubber, &line)?.as_bytes())?;
+            let out = scrub_json(scrubber, &line)?;
+            let spans = scrubber.take_pending();
+            scrubber.emit(spans, written);
+            written += out.len();
+            writer.write_all(out.as_bytes())?;
         }
     }
     writer.flush()?;
@@ -159,9 +176,14 @@ fn decode(quoted: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(serde_json::from_str::<String>(quoted)?))
 }
 
-/// Returns the replacement for a quoted string (quotes included),
-/// or `None` if nothing was found and the original bytes must stay.
-fn scrub_string(scrubber: &mut Scrubber, quoted: &str, role: Role) -> Result<Option<String>> {
+/// Returns the replacement for a quoted string (quotes included) and the
+/// spans of its placeholders within it, or `None` if nothing was found and
+/// the original bytes must stay.
+fn scrub_string(
+    scrubber: &mut Scrubber,
+    quoted: &str,
+    role: Role,
+) -> Result<Option<(String, Vec<Replacement>)>> {
     scrubber.check_cancelled()?;
     let raw = &quoted[1..quoted.len() - 1];
 
@@ -172,10 +194,16 @@ fn scrub_string(scrubber: &mut Scrubber, quoted: &str, role: Role) -> Result<Opt
         if findings.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(format!(
-            "\"{}\"",
-            scrubber.scrub_findings(raw, &findings)?
-        )));
+        let scrubbed = scrubber.scrub_findings(raw, &findings)?;
+        let spans = scrubber
+            .take_pending()
+            .into_iter()
+            .map(|mut r| {
+                r.span = r.span.start + 1..r.span.end + 1; // after the opening quote
+                r
+            })
+            .collect();
+        return Ok(Some((format!("\"{scrubbed}\""), spans)));
     }
 
     // Slow path: escapes (`\n`, `\/`, `é`) would glue onto matches or hide
@@ -186,8 +214,38 @@ fn scrub_string(scrubber: &mut Scrubber, quoted: &str, role: Role) -> Result<Opt
     if findings.is_empty() {
         return Ok(None);
     }
-    let scrubbed = scrubber.scrub_findings(&decoded, &findings)?;
-    Ok(Some(serde_json::to_string(&scrubbed)?))
+    let scrubbed = Zeroizing::new(scrubber.scrub_findings(&decoded, &findings)?);
+    let local = scrubber.take_pending();
+    Ok(Some(encode_with_spans(&scrubbed, local)?))
+}
+
+/// JSON-encode `text` (quotes included), moving each span to where its
+/// placeholder lands after escaping. Escaping is per character and
+/// placeholders (`[A-Z0-9_]`) need none, so encoding the pieces between them
+/// separately gives exactly `serde_json::to_string(text)`.
+fn encode_with_spans(text: &str, spans: Vec<Replacement>) -> Result<(String, Vec<Replacement>)> {
+    if spans.is_empty() {
+        return Ok((serde_json::to_string(text)?, spans));
+    }
+    let escape = |piece: &str| -> Result<String> {
+        let quoted = serde_json::to_string(piece)?;
+        Ok(quoted[1..quoted.len() - 1].to_owned())
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    let mut cursor = 0;
+    let mut moved = Vec::with_capacity(spans.len());
+    for mut r in spans {
+        out.push_str(&escape(&text[cursor..r.span.start])?);
+        let start = out.len();
+        out.push_str(&text[r.span.clone()]);
+        cursor = r.span.end;
+        r.span = start..out.len();
+        moved.push(r);
+    }
+    out.push_str(&escape(&text[cursor..])?);
+    out.push('"');
+    Ok((out, moved))
 }
 
 #[cfg(test)]

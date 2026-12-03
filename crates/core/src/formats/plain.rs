@@ -29,13 +29,18 @@ pub fn scrub_lines<R: BufRead, W: Write>(
     // One buffer reused for every line: zero allocations per line.
     // `Zeroizing` wipes it on drop, also when we leave early via `?`.
     let mut line = Zeroizing::new(String::with_capacity(LINE_CAPACITY));
+    let mut written = 0; // output bytes so far: where this line's spans start
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break; // EOF
         }
         scrubber.check_cancelled()?;
-        writer.write_all(scrubber.scrub(&line)?.as_bytes())?;
+        let out = scrubber.scrub(&line)?;
+        let spans = scrubber.take_pending();
+        scrubber.emit(spans, written);
+        written += out.len();
+        writer.write_all(out.as_bytes())?;
     }
     writer.flush()?;
     Ok(())
