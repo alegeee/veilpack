@@ -232,7 +232,7 @@ fn allowlist_and_custom_rules_apply() {
         out,
         "127.0.0.1 10.0.0.5 [IP_1] bob@example.com [EMAIL_1] [TICKET_1] [TICKET_1]"
     );
-    assert_eq!(spans[2].category, Category::custom("TICKET"));
+    assert_eq!(spans[2].category, Category::custom("TICKET").unwrap());
     assert_eq!(s.vault().rehydrate(&out).unwrap(), input);
 }
 
@@ -258,4 +258,24 @@ fn counts_are_occurrences_per_category_most_frequent_first() {
     assert_eq!(counts, [("EMAIL", 3), ("IP", 2), ("API_KEY", 1)]);
     s.clear_vault();
     assert!(s.counts().is_empty());
+}
+
+#[test]
+fn custom_rules_can_never_collide_with_a_builtin_placeholder() {
+    // No way to build a custom category labelled EMAIL: neither directly...
+    assert!(Category::custom("EMAIL").is_err());
+    // ...nor through a config rule that would also match e-mails.
+    let config = "[[custom_rules]]\nname = \"EMAIL\"\npattern = '[a-z]+@[a-z.]+'";
+    assert!(Config::from_toml(config).is_err());
+
+    // A custom rule matching the same text as the e-mail detector still gets
+    // its own label, and every [EMAIL_N] maps back to exactly one value.
+    let config = "[[custom_rules]]\nname = \"MAIL\"\npattern = 'b@y\\.io'";
+    let mut s = Scrubber::from_config(&Config::from_toml(config).unwrap()).unwrap();
+    let input = "a@x.io b@y.io [EMAIL_2]";
+    let (out, spans) = s.scrub_with_spans(input).unwrap();
+    assert_eq!(out, "[EMAIL_1] [MAIL_1] [EMAIL_2]");
+    assert_eq!(out.matches("[EMAIL_1]").count(), 1);
+    assert_eq!(placeholders(&spans), ["[EMAIL_1]", "[MAIL_1]"]);
+    assert_eq!(s.vault().rehydrate(&out).unwrap(), input);
 }

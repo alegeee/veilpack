@@ -12,7 +12,7 @@ pub mod vault;
 pub mod walker;
 
 pub use config::{Allowlist, Config, CustomDetector, CustomRule};
-pub use detector::{BUILTIN_LABELS, Category, Detector, Finding};
+pub use detector::{BUILTIN_LABELS, Category, CustomLabel, Detector, Finding};
 pub use detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 pub use error::{Result, VeilError};
 pub use formats::{Format, scrub_stream, scrub_stream_with_spans};

@@ -168,7 +168,7 @@ fn placeholder_tokens(text: &str) -> Vec<Range<usize>> {
 /// See `Vault::checkpoint`.
 pub(crate) struct Checkpoint {
     len: usize,
-    counters: HashMap<Category, usize>,
+    counters: HashMap<&'static str, (Category, usize)>,
     reserved: HashSet<String>,
     counts: HashMap<Category, usize>,
 }
@@ -180,8 +180,11 @@ pub struct Vault {
     by_original: HashMap<Secret, usize>,
     /// index -> placeholder text, e.g. `"[EMAIL_1]"`. Not sensitive.
     placeholders: Vec<String>,
-    /// Last number handed out (or skipped), per category.
-    counters: HashMap<Category, usize>,
+    /// Last number handed out (or skipped), per placeholder LABEL, with the
+    /// category that owns it. Keyed by label, not by category, so one
+    /// `[LABEL_N]` can never be handed out twice. (`Category::custom` already
+    /// refuses built-in labels; this keeps the vault correct on its own.)
+    counters: HashMap<&'static str, (Category, usize)>,
     /// Placeholder-shaped tokens found literally in the input before their
     /// number was handed out: never assigned to a real value. Not sensitive.
     reserved: HashSet<String>,
@@ -287,9 +290,9 @@ impl Vault {
             return None;
         }
         self.counters
-            .iter()
-            .find(|(category, last)| category.label() == label && number <= **last)
-            .map(|(&category, _)| category)
+            .get(label)
+            .filter(|(_, last)| number <= *last)
+            .map(|&(category, _)| category)
     }
 
     /// Replace every finding in `input` with its placeholder.
@@ -389,7 +392,10 @@ impl Vault {
         if let Some(&idx) = self.by_original.get(original) {
             return idx;
         }
-        let counter = self.counters.entry(category).or_insert(0);
+        let (_, counter) = self
+            .counters
+            .entry(category.label())
+            .or_insert((category, 0));
         // Skip numbers that appeared literally in the input (see module docs).
         let placeholder = loop {
             *counter += 1;

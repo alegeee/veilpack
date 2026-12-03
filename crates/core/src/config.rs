@@ -19,7 +19,7 @@
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
-use crate::detector::{BUILTIN_LABELS, Category, Detector, Finding};
+use crate::detector::{Category, Detector, Finding, custom_label_error};
 use crate::error::{Result, VeilError};
 
 /// Compiled-size cap for one custom pattern: a typo like `\w{1000}{1000}`
@@ -84,7 +84,15 @@ impl Allowlist {
         };
         empty(&self.values, "values")?;
         empty(&self.prefixes, "prefixes")?;
-        empty(&self.domains, "domains")
+        empty(&self.domains, "domains")?;
+        for domain in &self.domains {
+            if let Some(reason) = domain_error(domain) {
+                return Err(VeilError::Config(format!(
+                    "allowlist.domains: {domain:?}: {reason}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -100,6 +108,21 @@ impl Allowlist {
         self.values.iter().any(|v| v == value)
             || self.prefixes.iter().any(|p| value.starts_with(p.as_str()))
             || self.domains.iter().any(|d| matches_domain(value, d))
+    }
+}
+
+/// Why `domain` is not a usable allowlist domain, if it isn't. Leading dots
+/// are allowed (`.example.com`) and ignored, like in `matches_domain`.
+fn domain_error(domain: &str) -> Option<&'static str> {
+    let bare = domain.trim_start_matches('.');
+    if bare.is_empty() {
+        Some("empty domain")
+    } else if bare.contains(|c: char| c.is_whitespace() || c == '@') {
+        Some("must not contain spaces or '@'")
+    } else if bare.split('.').any(str::is_empty) {
+        Some("empty label (trailing or doubled dot)")
+    } else {
+        None
     }
 }
 
@@ -130,7 +153,9 @@ impl CustomDetector {
             .iter()
             .map(|rule| {
                 let name = rule.name.as_str();
-                validate_name(name)?;
+                if let Some(reason) = custom_label_error(name) {
+                    return Err(VeilError::Config(format!("custom rule {name:?}: {reason}")));
+                }
                 if seen.contains(&name) {
                     return Err(VeilError::Config(format!(
                         "custom rule {name}: duplicate name"
@@ -146,7 +171,7 @@ impl CustomDetector {
                     .size_limit(PATTERN_SIZE_LIMIT)
                     .build()
                     .map_err(|e| VeilError::Config(format!("custom rule {name}: {e}")))?;
-                Ok((Category::custom(name), regex))
+                Ok((Category::custom(name)?, regex))
             })
             .collect::<Result<_>>()?;
         Ok(Self { rules: compiled })
@@ -155,24 +180,6 @@ impl CustomDetector {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
-}
-
-fn validate_name(name: &str) -> Result<()> {
-    let well_formed = name.starts_with(|c: char| c.is_ascii_uppercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    if !well_formed {
-        return Err(VeilError::Config(format!(
-            "custom rule {name:?}: name must match ^[A-Z][A-Z0-9_]*$"
-        )));
-    }
-    if BUILTIN_LABELS.contains(&name) {
-        return Err(VeilError::Config(format!(
-            "custom rule {name}: name is a built-in category"
-        )));
-    }
-    Ok(())
 }
 
 impl Detector for CustomDetector {
@@ -246,6 +253,41 @@ mod tests {
     }
 
     #[test]
+    fn malformed_domains_are_rejected() {
+        for bad in [
+            ".",
+            "...",
+            "a..b",
+            "example.com.",
+            "ex ample.com",
+            " example.com",
+            "a@example.com",
+            "@",
+        ] {
+            let e = err(&format!("[allowlist]\ndomains = [{bad:?}]"));
+            assert!(e.contains("allowlist.domains"), "{bad:?}: {e}");
+        }
+        assert!(Config::from_toml("[allowlist]\ndomains = [\".example.com\"]").is_ok());
+    }
+
+    #[test]
+    fn valid_domain_never_allows_lookalikes() {
+        let c = Config::from_toml("[allowlist]\ndomains = [\"example.com\"]").unwrap();
+        let a = &c.allowlist;
+        assert!(a.allows("example.com") && a.allows("bob@example.com"));
+        for no in [
+            "notexample.com",
+            "bob@notexample.com",
+            "example.com.",
+            "example.com@",
+            "bob@example.com.",
+            "example.com.evil.io",
+        ] {
+            assert!(!a.allows(no), "{no}");
+        }
+    }
+
+    #[test]
     fn huge_patterns_are_rejected_not_compiled() {
         let e = err("[[custom_rules]]\nname = \"A\"\npattern = '\\w{1000}{1000}'");
         assert!(e.contains("custom rule A"), "{e}");
@@ -288,7 +330,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             d.detect("see JIRA-42"),
-            vec![Finding::new(4..11, Category::custom("TICKET"))]
+            vec![Finding::new(4..11, Category::custom("TICKET").unwrap())]
         );
     }
 }
