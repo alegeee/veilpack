@@ -111,6 +111,13 @@ that mentions `[EMAIL_1]`), that number is never given to a real value, or
 the literal text gets its own placeholder: rehydration always gives back the
 exact input.
 
+Core callers that re-scrub an AI answer using the same vault can opt into
+`PlaceholderPolicy::Passthrough`. Already-assigned tokens stay unchanged,
+remain available to `rehydrate`, and are reported in replacement spans with
+`passthrough: true`. Findings that overlap those tokens are discarded. The
+default is `Escape`, which keeps the behavior described above and used by the
+CLI.
+
 ### Summary line
 
 ```console
@@ -145,6 +152,25 @@ veil: using config .veil.toml (3 allowlist entries, 1 custom rules)
 on stderr. A `.veil.toml` in the current folder is **never** picked up on its
 own: a cloned repository can't quietly allowlist your secrets. Unknown keys,
 empty allowlist entries and invalid patterns are errors, not warnings.
+
+`Scrubber::set_config(&Config)` replaces the custom detectors and allowlist
+only after they validate. The vault stays intact: existing placeholders remain
+rehydratable and keep their original numbering even if rules or categories
+change. Newly allowlisted values are left in clear on future scrubs, while
+their earlier placeholders can still be rehydrated. Custom label counters
+continue when a label is reused. An invalid update leaves the scrubber and its
+vault unchanged.
+
+### Literal regex terms
+
+`veil_core::literal::pattern(term, options)` compiles an escaped regex group
+for user supplied literal terms. It normalizes terms to NFC and also matches
+their NFD spelling, treats each whitespace run as `\s+`, and equates straight
+and curly apostrophes. Regex metacharacters remain literal. NFKC compatibility
+forms (including fullwidth letters and ligatures), reordering several
+combining marks, zero-width characters and hyphen variants are not normalized.
+Callers can join multiple returned groups with `|` and use them in a
+`CustomRule`.
 
 ## Performance
 
