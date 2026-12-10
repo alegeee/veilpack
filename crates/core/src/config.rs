@@ -167,9 +167,7 @@ impl CustomDetector {
                         "custom rule {name}: empty pattern"
                     )));
                 }
-                let source = crate::literal::compact_joined_patterns(&rule.pattern)
-                    .unwrap_or_else(|| rule.pattern.clone());
-                let regex = RegexBuilder::new(&source)
+                let regex = RegexBuilder::new(&rule.pattern)
                     .size_limit(PATTERN_SIZE_LIMIT)
                     .build()
                     .map_err(|e| VeilError::Config(format!("custom rule {name}: {e}")))?;

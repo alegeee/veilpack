@@ -46,13 +46,16 @@ impl Format {
 }
 
 /// Scrub `reader` into `writer` using the given format.
+///
+/// If an error occurs after partial output has been written, the vault keeps
+/// entries allocated for that output so their placeholders cannot be reused.
 pub fn scrub_stream<R: BufRead, W: Write>(
     scrubber: &mut Scrubber,
     format: Format,
     mut reader: R,
     mut writer: W,
 ) -> Result<()> {
-    scrubber.atomic(|scrubber| match format {
+    match format {
         Format::Plain => plain::scrub_lines(scrubber, reader, writer),
         Format::Ndjson => json::scrub_ndjson(scrubber, reader, writer),
         Format::Csv => csv::scrub_csv(scrubber, reader, writer),
@@ -67,7 +70,7 @@ pub fn scrub_stream<R: BufRead, W: Write>(
             writer.flush()?;
             Ok(())
         }
-    })
+    }
 }
 
 /// Like `scrub_stream`, also returning where every placeholder sits in the

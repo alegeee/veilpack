@@ -169,8 +169,10 @@ their NFD spelling, treats each whitespace run as `\s+`, and equates straight
 and curly apostrophes. Regex metacharacters remain literal. NFKC compatibility
 forms (including fullwidth letters and ligatures), reordering several
 combining marks, zero-width characters and hyphen variants are not normalized.
-Callers can join multiple returned groups with `|` and use them in a
-`CustomRule`.
+For a list, `veil_core::literal::patterns(&[(term, options), ...])` returns an
+ordered alternation compacted without changing leftmost-first precedence. Use
+that result in a `CustomRule`; custom rule regexes themselves are compiled
+exactly as written.
 
 ## Performance
 

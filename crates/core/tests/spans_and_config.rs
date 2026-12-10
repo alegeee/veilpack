@@ -234,19 +234,14 @@ fn failed_scrub_does_not_commit_literal_reservations_or_vault_changes() {
 }
 
 #[test]
-fn failed_stream_rolls_back_earlier_chunks_and_placeholder_reservations() {
+fn failed_stream_keeps_earlier_output_and_placeholder_reservations() {
     let mut s = scrubber();
     let mut output = Vec::new();
     let input = std::io::Cursor::new(b"[EMAIL_9]\na@x.io\nbad\xff\n");
     assert!(scrub_stream(&mut s, Format::Plain, input, &mut output).is_err());
-    assert!(s.vault().is_empty());
-    assert!(s.counts().is_empty());
-
-    let emails = (0..9)
-        .map(|i| format!("u{i}@x.io"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(s.scrub(&emails).unwrap().ends_with("[EMAIL_9]"));
+    assert_eq!(output, b"[EMAIL_9]\n[EMAIL_1]\n");
+    assert_eq!(s.counts(), vec![(Category::Email, 1)]);
+    assert_eq!(s.scrub("b@x.io").unwrap(), "[EMAIL_2]");
 }
 
 #[test]
@@ -376,6 +371,54 @@ fn passthrough_protects_tokens_from_custom_findings_and_ignores_placeholder_allo
         .preview(&ignored, |s| s.scrub("[EMAIL_1] and c@x.io"))
         .unwrap();
     assert_eq!(preview, "[EMAIL_1] and [EMAIL_2]");
+}
+
+#[test]
+fn passthrough_drops_only_findings_contained_in_assigned_tokens() {
+    let mut s = scrubber();
+    s.scrub("a@x.io").unwrap();
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+
+    let crossing =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'tok_\\S+'").unwrap();
+    s.set_config(&crossing).unwrap();
+    let input = "auth tok_s3cr3tV4lue[EMAIL_1]";
+    assert_eq!(s.scrub(input).unwrap(), "auth [TOKEN_1]");
+
+    let contained =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'EMAIL'").unwrap();
+    s.set_config(&contained).unwrap();
+    let (out, spans) = s.scrub_with_spans("[EMAIL_1]").unwrap();
+    assert_eq!(out, "[EMAIL_1]");
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].passthrough);
+
+    let adjacent =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'prefix|suffix'").unwrap();
+    s.set_config(&adjacent).unwrap();
+    let (out, spans) = s.scrub_with_spans("prefix[EMAIL_1]suffix").unwrap();
+    assert_eq!(out, "[TOKEN_2][EMAIL_1][TOKEN_3]");
+    assert!(spans.iter().any(|span| span.passthrough));
+    assert_eq!(spans.len(), 3);
+}
+
+#[test]
+fn custom_rule_alternatives_keep_the_written_leftmost_first_semantics() {
+    let cases = [
+        (
+            r"(?i:\bMario Rossi S\.r\.l\.)|(?:\bMario Rossi\b)",
+            "Mario Rossi S.r.l.",
+        ),
+        (r"(?:\bab)|(?:a)", "ab"),
+    ];
+    for (pattern, input) in cases {
+        let config = Config::from_toml(&format!(
+            "[[custom_rules]]\nname = \"CLIENT\"\npattern = '{pattern}'"
+        ))
+        .unwrap();
+        let mut s = Scrubber::from_config(&config).unwrap();
+        assert_eq!(s.scrub(input).unwrap(), "[CLIENT_1]");
+    }
 }
 
 #[test]

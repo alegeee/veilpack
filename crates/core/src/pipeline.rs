@@ -279,14 +279,31 @@ impl Scrubber {
             Vec::new()
         };
         let reserved_tokens = self.vault.unassigned_tokens(text);
-        // Assigned placeholders are protected before ordinary overlap
-        // resolution, so even a longer custom finding cannot consume them.
+        // A placeholder is passed through only when no finding extends beyond
+        // it. Crossing findings take ownership of the whole token; findings
+        // fully inside a token are always suppressed.
+        let crossed: Vec<bool> = passthrough
+            .iter()
+            .map(|(token, _)| {
+                findings.iter().any(|finding| {
+                    token.start < finding.span.end
+                        && finding.span.start < token.end
+                        && !(finding.span.start >= token.start && finding.span.end <= token.end)
+                })
+            })
+            .collect();
+        let active_passthrough: Vec<_> = passthrough
+            .iter()
+            .zip(&crossed)
+            .filter(|(_, crossed)| !**crossed)
+            .map(|(token, _)| token.clone())
+            .collect();
         let filtered: Vec<Finding> = findings
             .iter()
             .filter(|finding| {
-                !passthrough
-                    .iter()
-                    .any(|(span, _)| span.start < finding.span.end && finding.span.start < span.end)
+                !passthrough.iter().any(|(span, _)| {
+                    finding.span.start >= span.start && finding.span.end <= span.end
+                })
             })
             .cloned()
             .collect();
@@ -308,7 +325,7 @@ impl Scrubber {
             text,
             &kept,
             self.pending.as_mut(),
-            &passthrough,
+            &active_passthrough,
             &reserved_tokens,
         )?;
         // Disjoint field borrows: `recorder` mutably, `vault` immutably.
