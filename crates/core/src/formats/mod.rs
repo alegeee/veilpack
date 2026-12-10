@@ -46,6 +46,9 @@ impl Format {
 }
 
 /// Scrub `reader` into `writer` using the given format.
+///
+/// If an error occurs after partial output has been written, the vault keeps
+/// entries allocated for that output so their placeholders cannot be reused.
 pub fn scrub_stream<R: BufRead, W: Write>(
     scrubber: &mut Scrubber,
     format: Format,

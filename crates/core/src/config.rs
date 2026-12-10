@@ -74,7 +74,7 @@ impl Config {
 }
 
 impl Allowlist {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let empty = |list: &[String], what: &str| -> Result<()> {
             if list.iter().any(|v| v.trim().is_empty()) {
                 // An empty prefix would match every value: nothing scrubbed.

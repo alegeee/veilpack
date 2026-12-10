@@ -3,7 +3,8 @@
 use std::io::Cursor;
 
 use veil_core::{
-    Category, Config, Format, Replacement, Scrubber, scrub_stream, scrub_stream_with_spans,
+    Category, Config, CustomRule, Finding, Format, PlaceholderPolicy, Replacement, Scrubber,
+    scrub_stream, scrub_stream_with_spans,
 };
 
 fn scrubber() -> Scrubber {
@@ -202,6 +203,48 @@ fn unknown_literal_is_left_alone_and_its_number_skipped() {
 }
 
 #[test]
+fn unassigned_email_nine_is_reserved() {
+    let mut s = scrubber();
+    let mut input = String::from("[EMAIL_9]");
+    let mut expected = String::from("[EMAIL_9]");
+    for i in 0..9 {
+        input.push_str(&format!(" u{i}@x.io"));
+        expected.push_str(&format!(" [EMAIL_{}]", if i < 8 { i + 1 } else { 10 }));
+    }
+    assert_eq!(s.scrub(&input).unwrap(), expected);
+    assert_eq!(s.vault().rehydrate(&expected).unwrap(), input);
+}
+
+#[test]
+fn failed_scrub_does_not_commit_literal_reservations_or_vault_changes() {
+    let mut s = scrubber();
+    let invalid = Finding::new(0..100, Category::Email);
+    assert!(s.scrub_findings("[EMAIL_9]", &[invalid]).is_err());
+    assert!(s.counts().is_empty());
+    // The failed operation did not reserve 9; the ninth value can use it.
+    let mut input = String::new();
+    for i in 0..9 {
+        if i > 0 {
+            input.push(' ');
+        }
+        input.push_str(&format!("u{i}@x.io"));
+    }
+    let out = s.scrub(&input).unwrap();
+    assert!(out.ends_with("[EMAIL_9]"), "{out}");
+}
+
+#[test]
+fn failed_stream_keeps_earlier_output_and_placeholder_reservations() {
+    let mut s = scrubber();
+    let mut output = Vec::new();
+    let input = std::io::Cursor::new(b"[EMAIL_9]\na@x.io\nbad\xff\n");
+    assert!(scrub_stream(&mut s, Format::Plain, input, &mut output).is_err());
+    assert_eq!(output, b"[EMAIL_9]\n[EMAIL_1]\n");
+    assert_eq!(s.counts(), vec![(Category::Email, 1)]);
+    assert_eq!(s.scrub("b@x.io").unwrap(), "[EMAIL_2]");
+}
+
+#[test]
 fn preview_rolls_back_reservations_too() {
     let mut s = scrubber();
     let none: &[&str] = &[];
@@ -278,4 +321,225 @@ fn custom_rules_can_never_collide_with_a_builtin_placeholder() {
     assert_eq!(out.matches("[EMAIL_1]").count(), 1);
     assert_eq!(placeholders(&spans), ["[EMAIL_1]", "[MAIL_1]"]);
     assert_eq!(s.vault().rehydrate(&out).unwrap(), input);
+}
+
+#[test]
+fn assigned_placeholder_passthrough_preserves_spans_counts_and_rehydration() {
+    let mut s = scrubber();
+    assert_eq!(s.scrub("a@x.io").unwrap(), "[EMAIL_1]");
+    let before = s.counts();
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+
+    let (only_token, token_spans) = s.scrub_with_spans("[EMAIL_1]").unwrap();
+    assert_eq!(only_token, "[EMAIL_1]");
+    assert_eq!(s.counts(), before);
+    assert_eq!(token_spans.len(), 1);
+    assert_eq!(token_spans[0].span, 0..9);
+    assert_eq!(token_spans[0].placeholder, "[EMAIL_1]");
+    assert!(token_spans[0].passthrough);
+
+    let input = "[EMAIL_1] and b@x.io";
+    let (out, spans) = s.scrub_with_spans(input).unwrap();
+    assert_eq!(out, "[EMAIL_1] and [EMAIL_2]");
+    assert_eq!(&out[spans[0].span.clone()], "[EMAIL_1]");
+    assert_eq!(spans[0].span, 0..9);
+    assert!(spans[0].passthrough);
+    assert!(!spans[1].passthrough);
+    assert_eq!(spans[1].span, 14..23);
+    assert_eq!(s.vault().rehydrate(&out).unwrap(), "a@x.io and b@x.io");
+}
+
+#[test]
+fn passthrough_protects_tokens_from_custom_findings_and_ignores_placeholder_allowlist() {
+    let mut s = scrubber();
+    s.scrub("a@x.io").unwrap();
+    let config = Config::from_toml(
+        "[allowlist]\nvalues = [\"[EMAIL_1]\"]\n[[custom_rules]]\nname = \"UPPER\"\npattern = '[A-Z_]+'",
+    )
+    .unwrap();
+    s.set_config(&config).unwrap();
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+
+    let (out, spans) = s.scrub_with_spans("[EMAIL_1]").unwrap();
+    assert_eq!(out, "[EMAIL_1]");
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].passthrough);
+    assert_eq!(s.vault().len(), 1);
+
+    let ignored = ["[EMAIL_1]"];
+    let (preview, _) = s
+        .preview(&ignored, |s| s.scrub("[EMAIL_1] and c@x.io"))
+        .unwrap();
+    assert_eq!(preview, "[EMAIL_1] and [EMAIL_2]");
+}
+
+#[test]
+fn passthrough_drops_only_findings_contained_in_assigned_tokens() {
+    let mut s = scrubber();
+    s.scrub("a@x.io").unwrap();
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+
+    let crossing =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'tok_\\S+'").unwrap();
+    s.set_config(&crossing).unwrap();
+    let input = "auth tok_s3cr3tV4lue[EMAIL_1]";
+    assert_eq!(s.scrub(input).unwrap(), "auth [TOKEN_1]");
+
+    let contained =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'EMAIL'").unwrap();
+    s.set_config(&contained).unwrap();
+    let (out, spans) = s.scrub_with_spans("[EMAIL_1]").unwrap();
+    assert_eq!(out, "[EMAIL_1]");
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].passthrough);
+
+    let adjacent =
+        Config::from_toml("[[custom_rules]]\nname = \"TOKEN\"\npattern = 'prefix|suffix'").unwrap();
+    s.set_config(&adjacent).unwrap();
+    let (out, spans) = s.scrub_with_spans("prefix[EMAIL_1]suffix").unwrap();
+    assert_eq!(out, "[TOKEN_2][EMAIL_1][TOKEN_3]");
+    assert!(spans.iter().any(|span| span.passthrough));
+    assert_eq!(spans.len(), 3);
+}
+
+#[test]
+fn custom_rule_alternatives_keep_the_written_leftmost_first_semantics() {
+    let cases = [
+        (
+            r"(?i:\bMario Rossi S\.r\.l\.)|(?:\bMario Rossi\b)",
+            "Mario Rossi S.r.l.",
+        ),
+        (r"(?:\bab)|(?:a)", "ab"),
+    ];
+    for (pattern, input) in cases {
+        let config = Config::from_toml(&format!(
+            "[[custom_rules]]\nname = \"CLIENT\"\npattern = '{pattern}'"
+        ))
+        .unwrap();
+        let mut s = Scrubber::from_config(&config).unwrap();
+        assert_eq!(s.scrub(input).unwrap(), "[CLIENT_1]");
+    }
+}
+
+#[test]
+fn passthrough_spans_work_for_all_formats_and_streams() {
+    let cases = [
+        (Format::Plain, "[EMAIL_1] b@x.io", "[EMAIL_1] [EMAIL_2]"),
+        (
+            Format::Json,
+            "{\"m\":\"[EMAIL_1] b@x.io\"}",
+            "{\"m\":\"[EMAIL_1] [EMAIL_2]\"}",
+        ),
+        (
+            Format::Ndjson,
+            "{\"m\":\"[EMAIL_1] b@x.io\"}\n",
+            "{\"m\":\"[EMAIL_1] [EMAIL_2]\"}\n",
+        ),
+        (
+            Format::Csv,
+            "m\n[EMAIL_1] b@x.io\n",
+            "m\n[EMAIL_1] [EMAIL_2]\n",
+        ),
+    ];
+    for (format, input, expected) in cases {
+        let mut s = scrubber();
+        s.scrub("a@x.io").unwrap();
+        s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+        let mut output = Vec::new();
+        let spans =
+            scrub_stream_with_spans(&mut s, format, Cursor::new(input), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output, expected, "{format:?}");
+        let pass = spans.iter().find(|r| r.passthrough).unwrap();
+        assert_eq!(&output[pass.span.clone()], "[EMAIL_1]", "{format:?}");
+        assert_eq!(
+            s.vault().rehydrate(&output).unwrap(),
+            input.replace("[EMAIL_1]", "a@x.io"),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn passthrough_preview_rolls_back_but_commit_keeps_new_secret() {
+    let mut s = scrubber();
+    s.scrub("a@x.io").unwrap();
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+    let before = s.counts();
+    let job = |s: &mut Scrubber| s.scrub("[EMAIL_1] b@x.io");
+    let (preview, _) = s.preview(&[] as &[&str], job).unwrap();
+    assert_eq!(preview, "[EMAIL_1] [EMAIL_2]");
+    assert_eq!(s.counts(), before);
+    let (committed, _) = s.commit(&[] as &[&str], job).unwrap();
+    assert_eq!(committed, preview);
+    assert_eq!(s.vault().rehydrate(&committed).unwrap(), "a@x.io b@x.io");
+}
+
+#[test]
+fn set_config_keeps_vault_counters_and_is_atomic_on_error() {
+    let first =
+        Config::from_toml("[[custom_rules]]\nname = \"CLIENT\"\npattern = 'alice'").unwrap();
+    let mut s = Scrubber::from_config(&first).unwrap();
+    assert_eq!(s.scrub("alice").unwrap(), "[CLIENT_1]");
+    assert_eq!(
+        Category::custom("CLIENT").unwrap(),
+        Category::custom("CLIENT").unwrap()
+    );
+
+    let second = Config::from_toml(
+        "[allowlist]\nvalues = [\"alice\"]\n[[custom_rules]]\nname = \"CLIENT\"\npattern = 'bob'",
+    )
+    .unwrap();
+    s.set_config(&second).unwrap();
+    assert_eq!(s.scrub("alice bob").unwrap(), "alice [CLIENT_2]");
+    assert_eq!(s.vault().rehydrate("[CLIENT_1]").unwrap(), "alice");
+
+    let before = s.counts();
+    let invalid = Config {
+        allowlist: Default::default(),
+        custom_rules: vec![CustomRule {
+            name: "CLIENT".into(),
+            pattern: "[".into(),
+        }],
+    };
+    assert!(s.set_config(&invalid).is_err());
+    assert_eq!(s.counts(), before);
+    assert_eq!(s.scrub("alice bob").unwrap(), "alice [CLIENT_2]");
+}
+
+#[test]
+fn set_config_preserves_job_ignored_recorder_cancel_flag_and_policy() {
+    let updated = Config::from_toml("[[custom_rules]]\nname = \"ITEM\"\npattern = 'bob'").unwrap();
+    let mut s = scrubber();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    s.set_cancel_flag(cancel.clone());
+    s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+    let (_, report) = s
+        .preview(&["bob"], |s| {
+            s.set_config(&updated)?;
+            assert_eq!(s.scrub("bob")?, "bob");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].original.as_str(), "bob");
+    assert_eq!(report[0].placeholder, None);
+    assert_eq!(report[0].count, 1);
+    assert_eq!(s.placeholder_policy(), PlaceholderPolicy::Passthrough);
+
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(s.check_cancelled().is_err());
+}
+
+#[test]
+fn a_value_keeps_its_original_placeholder_after_a_category_change() {
+    let first =
+        Config::from_toml("[[custom_rules]]\nname = \"CLIENT\"\npattern = 'alice'").unwrap();
+    let mut s = Scrubber::from_config(&first).unwrap();
+    assert_eq!(s.scrub("alice").unwrap(), "[CLIENT_1]");
+    let second =
+        Config::from_toml("[[custom_rules]]\nname = \"OTHER\"\npattern = 'alice'").unwrap();
+    s.set_config(&second).unwrap();
+    assert_eq!(s.scrub("alice").unwrap(), "[CLIENT_1]");
+    assert_eq!(s.vault().rehydrate("[CLIENT_1]").unwrap(), "alice");
 }
