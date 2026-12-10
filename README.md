@@ -54,7 +54,7 @@ The Linux builds are statically linked against musl: no glibc version
 requirement, so they also run on older distros and in Alpine containers.
 
 ```console
-$ V=v0.1.1 T=x86_64-unknown-linux-musl
+$ V=v0.3.0 T=x86_64-unknown-linux-musl
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
 $ sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -70,7 +70,7 @@ binaries are not notarized: if the archive was downloaded with a browser, run
 Requires Rust 1.88+.
 
 ```console
-$ cargo install --git https://github.com/alegeee/veilpack --tag v0.1.1 veil-cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.3.0 veil-cli
 ```
 
 or from a clone: `cargo install --path crates/cli`.
@@ -191,7 +191,7 @@ Apple Silicon laptop, release build. Reproduce with
 `python3 scripts/gen_bench_log.py bench.log [--few-distinct]` and
 `/usr/bin/time -l veil scrub bench.log -o /dev/null`.
 
-## Limits (v0.1)
+## Limits
 
 - Detection is pattern-based (regex, checksums, entropy): no NER, so names
   and street addresses in free text are not detected.
