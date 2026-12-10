@@ -28,6 +28,10 @@ pub enum VeilError {
     #[error("invalid detector pattern: {0}")]
     Pattern(#[from] regex::Error),
 
+    /// A literal search term is empty or contains control characters.
+    #[error("invalid literal term")]
+    InvalidLiteral,
+
     /// Input declared as JSON is not valid JSON (or a string failed to re-encode).
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),

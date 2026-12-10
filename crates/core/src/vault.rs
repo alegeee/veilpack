@@ -117,6 +117,8 @@ pub struct Replacement {
     pub span: Range<usize>,
     pub category: Category,
     pub placeholder: String,
+    /// True when an assigned input placeholder was preserved verbatim.
+    pub passthrough: bool,
 }
 
 /// `[LABEL_N]` -> `(LABEL, N)`: an upper-case label (`A-Z`, digits, `_`,
@@ -258,10 +260,9 @@ impl Vault {
     /// Handle placeholder-shaped tokens that appear literally in `text`.
     ///
     /// A token whose number is still free is reserved, so no real value will
-    /// ever get it. A token already handed out is returned as a finding of
-    /// its category: scrubbing it gives it a fresh placeholder, so the output
-    /// stays unambiguous and `rehydrate` restores the literal text.
-    pub(crate) fn literal_findings(&mut self, text: &str) -> Vec<Finding> {
+    /// ever get it. Assigned tokens become findings under the default policy;
+    /// passthrough mode reports them separately and leaves them unchanged.
+    pub(crate) fn literal_findings(&self, text: &str, passthrough: bool) -> Vec<Finding> {
         if !text.contains('[') {
             return Vec::new(); // fast path: almost every line
         }
@@ -269,13 +270,37 @@ impl Vault {
         for span in placeholder_tokens(text) {
             let token = &text[span.clone()];
             match self.assigned_category(token) {
-                Some(category) => findings.push(Finding::new(span, category)),
-                None => {
-                    self.reserved.insert(token.to_owned());
-                }
+                Some(category) if !passthrough => findings.push(Finding::new(span, category)),
+                Some(_) => {}
+                None => {}
             }
         }
         findings
+    }
+
+    /// Assigned placeholder spans and their categories, in input order.
+    pub(crate) fn assigned_tokens(&self, text: &str) -> Vec<(Range<usize>, Category)> {
+        placeholder_tokens(text)
+            .into_iter()
+            .filter_map(|span| {
+                let category = self.assigned_category(&text[span.clone()])?;
+                Some((span, category))
+            })
+            .collect()
+    }
+
+    /// Placeholder-shaped tokens not assigned by this vault. These are
+    /// committed as reservations only once the corresponding scrub succeeds.
+    pub(crate) fn unassigned_tokens(&self, text: &str) -> Vec<String> {
+        placeholder_tokens(text)
+            .into_iter()
+            .filter_map(|span| {
+                let token = &text[span];
+                self.assigned_category(token)
+                    .is_none()
+                    .then(|| token.to_owned())
+            })
+            .collect()
     }
 
     /// Whether `text` is one of the placeholders handed out so far.
@@ -310,7 +335,20 @@ impl Vault {
         &mut self,
         input: &str,
         findings: &[Finding],
+        spans: Option<&mut Vec<Replacement>>,
+    ) -> Result<String> {
+        self.scrub_with_spans_and_tokens(input, findings, spans, &[], &[])
+    }
+
+    /// Shared replacement path for passthrough tokens. Both ordinary spans
+    /// and passthrough spans are validated before the vault is mutated.
+    pub(crate) fn scrub_with_spans_and_tokens(
+        &mut self,
+        input: &str,
+        findings: &[Finding],
         mut spans: Option<&mut Vec<Replacement>>,
+        passthrough: &[(Range<usize>, Category)],
+        reserved_tokens: &[String],
     ) -> Result<String> {
         let resolved = resolve_overlaps(findings);
 
@@ -320,24 +358,81 @@ impl Vault {
             .map(|f| f.text(input))
             .collect::<Result<_>>()?;
 
+        let tokens: Vec<&str> = passthrough
+            .iter()
+            .map(|(span, _)| {
+                input
+                    .get(span.clone())
+                    .ok_or(crate::error::VeilError::InvalidSpan {
+                        start: span.start,
+                        end: span.end,
+                        len: input.len(),
+                    })
+            })
+            .collect::<Result<_>>()?;
+
+        enum Event<'a> {
+            Finding(&'a Finding, &'a str),
+            Passthrough(Category, &'a str),
+        }
+        let mut events: Vec<(Range<usize>, Event<'_>)> = resolved
+            .iter()
+            .zip(originals)
+            .map(|(finding, original)| (finding.span.clone(), Event::Finding(finding, original)))
+            .chain(
+                passthrough
+                    .iter()
+                    .zip(tokens)
+                    .map(|((span, category), token)| {
+                        (span.clone(), Event::Passthrough(*category, token))
+                    }),
+            )
+            .collect();
+        events.sort_by_key(|(span, _)| span.start);
+
+        if events.windows(2).any(|w| w[0].0.end > w[1].0.start) {
+            return Err(crate::error::VeilError::Config(
+                "passthrough token overlaps a replacement".into(),
+            ));
+        }
+
+        // Reservations are committed only after all spans have been checked.
+        self.reserved.extend(reserved_tokens.iter().cloned());
+
         let mut out = String::with_capacity(input.len());
         let mut cursor = 0;
-        for (finding, original) in resolved.iter().zip(originals) {
+        for (range, event) in events {
             // Slicing can't panic: `text()` proved both span ends are char
             // boundaries, and `cursor` is a previous (validated) span end.
-            out.push_str(&input[cursor..finding.span.start]);
-            let idx = self.index_for(original, finding.category);
-            let placeholder = &self.placeholders[idx];
-            if let Some(spans) = spans.as_deref_mut() {
-                spans.push(Replacement {
-                    span: out.len()..out.len() + placeholder.len(),
-                    category: finding.category,
-                    placeholder: placeholder.clone(),
-                });
+            out.push_str(&input[cursor..range.start]);
+            match event {
+                Event::Finding(finding, original) => {
+                    let idx = self.index_for(original, finding.category);
+                    let placeholder = &self.placeholders[idx];
+                    if let Some(spans) = spans.as_deref_mut() {
+                        spans.push(Replacement {
+                            span: out.len()..out.len() + placeholder.len(),
+                            category: finding.category,
+                            placeholder: placeholder.clone(),
+                            passthrough: false,
+                        });
+                    }
+                    out.push_str(placeholder);
+                    *self.counts.entry(finding.category).or_insert(0) += 1;
+                }
+                Event::Passthrough(category, token) => {
+                    if let Some(spans) = spans.as_deref_mut() {
+                        spans.push(Replacement {
+                            span: out.len()..out.len() + token.len(),
+                            category,
+                            placeholder: token.to_owned(),
+                            passthrough: true,
+                        });
+                    }
+                    out.push_str(token);
+                }
             }
-            out.push_str(placeholder);
-            *self.counts.entry(finding.category).or_insert(0) += 1;
-            cursor = finding.span.end;
+            cursor = range.end;
         }
         out.push_str(&input[cursor..]);
         Ok(out)

@@ -21,6 +21,25 @@ use crate::detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
 use crate::error::{Result, VeilError};
 use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
 
+/// How assigned placeholder-shaped tokens are handled during scrubbing.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlaceholderPolicy {
+    /// Preserve v0.2 behavior: escape literal occurrences through the vault.
+    #[default]
+    Escape,
+    /// Preserve assigned placeholders verbatim and report them as passthrough spans.
+    Passthrough,
+}
+
+fn default_detectors() -> Result<Vec<Box<dyn Detector>>> {
+    Ok(vec![
+        Box::new(RegexDetector::new()?),
+        Box::new(EuGdprDetector::new()?),
+        Box::new(EntropyDetector::new()),
+    ])
+}
+
 /// One distinct sensitive value seen during a job.
 pub struct ValueReport {
     /// The original value, shown to the user so they can decide. Zeroized on drop.
@@ -84,6 +103,7 @@ pub struct Scrubber {
     /// output stream by a format.
     pending: Option<Vec<Replacement>>,
     emitted: Option<Vec<Replacement>>,
+    placeholder_policy: PlaceholderPolicy,
 }
 
 impl Scrubber {
@@ -97,18 +117,40 @@ impl Scrubber {
             allowlist: Allowlist::default(),
             pending: None,
             emitted: None,
+            placeholder_policy: PlaceholderPolicy::Escape,
         }
     }
 
     /// Default detectors plus the config's custom rules and allowlist.
     pub fn from_config(config: &Config) -> Result<Self> {
         let mut scrubber = Self::with_default_detectors()?;
+        scrubber.set_config(config)?;
+        Ok(scrubber)
+    }
+
+    /// Replace the detector set and allowlist atomically while retaining the
+    /// vault, job state, cancellation flag, span recorder and placeholder policy.
+    pub fn set_config(&mut self, config: &Config) -> Result<()> {
+        config.allowlist.validate()?;
+        let mut detectors = default_detectors()?;
         let custom = CustomDetector::new(&config.custom_rules)?;
         if !custom.is_empty() {
-            scrubber.detectors.push(Box::new(custom));
+            detectors.push(Box::new(custom));
         }
-        scrubber.allowlist = config.allowlist.clone();
-        Ok(scrubber)
+        let allowlist = config.allowlist.clone();
+
+        self.detectors = detectors;
+        self.allowlist = allowlist;
+        Ok(())
+    }
+
+    /// Select whether already-assigned placeholders pass through unchanged.
+    pub fn set_placeholder_policy(&mut self, policy: PlaceholderPolicy) {
+        self.placeholder_policy = policy;
+    }
+
+    pub fn placeholder_policy(&self) -> PlaceholderPolicy {
+        self.placeholder_policy
     }
 
     /// Replacements made so far, per category, most frequent first
@@ -135,24 +177,32 @@ impl Scrubber {
 
     /// All v1.0 detectors: regex, entropy and the EU/GDPR preset.
     pub fn with_default_detectors() -> Result<Self> {
-        Ok(Self::new(vec![
-            Box::new(RegexDetector::new()?),
-            Box::new(EuGdprDetector::new()?),
-            Box::new(EntropyDetector::new()),
-        ]))
-    }
-
-    /// Raw findings from every detector (overlaps included).
-    pub fn detect(&self, text: &str) -> Vec<Finding> {
-        self.detectors.iter().flat_map(|d| d.detect(text)).collect()
+        Ok(Self::new(default_detectors()?))
     }
 
     /// Detect and replace in one step. Placeholders stay consistent
     /// across calls because the same `Vault` is reused.
     pub fn scrub(&mut self, text: &str) -> Result<String> {
-        let mut findings = self.literal_findings(text);
-        findings.extend(self.detect(text));
-        self.scrub_findings(text, &findings)
+        self.atomic(|s| {
+            let mut findings = s.literal_findings(text);
+            findings.extend(s.detect(text));
+            s.scrub_findings(text, &findings)
+        })
+    }
+
+    /// Roll back every vault change made by `job` if it returns an error.
+    pub(crate) fn atomic<T>(&mut self, job: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let checkpoint = self.vault.checkpoint();
+        let result = job(self);
+        if result.is_err() {
+            self.vault.rollback(checkpoint);
+        }
+        result
+    }
+
+    /// Raw findings from every detector (overlaps included).
+    pub fn detect(&self, text: &str) -> Vec<Finding> {
+        self.detectors.iter().flat_map(|d| d.detect(text)).collect()
     }
 
     /// Like `scrub`, also returning where each placeholder sits in the output
@@ -164,11 +214,16 @@ impl Scrubber {
         result.map(|out| (out, spans))
     }
 
-    /// Findings for placeholder-shaped tokens already in the input, which
-    /// must be scrubbed so they can't be confused with ours (see `vault`).
-    /// Formats add these to every unit, whatever its role.
+    /// Findings for placeholder-shaped tokens already in the input. Under
+    /// `Escape`, assigned tokens become fresh vault entries; in passthrough
+    /// mode they are omitted here and preserved by `scrub_findings`. Unknown
+    /// tokens are reserved after the unit validates. Formats call this for
+    /// every unit, whatever its role.
     pub(crate) fn literal_findings(&mut self, text: &str) -> Vec<Finding> {
-        self.vault.literal_findings(text)
+        self.vault.literal_findings(
+            text,
+            self.placeholder_policy == PlaceholderPolicy::Passthrough,
+        )
     }
 
     /// Run `run` with span recording on; returns the spans the formats emitted.
@@ -218,7 +273,24 @@ impl Scrubber {
     /// Every format goes through here: the single choke point where the
     /// ignore list and the job report are applied.
     pub fn scrub_findings(&mut self, text: &str, findings: &[Finding]) -> Result<String> {
-        let resolved = resolve_overlaps(findings);
+        let passthrough = if self.placeholder_policy == PlaceholderPolicy::Passthrough {
+            self.vault.assigned_tokens(text)
+        } else {
+            Vec::new()
+        };
+        let reserved_tokens = self.vault.unassigned_tokens(text);
+        // Assigned placeholders are protected before ordinary overlap
+        // resolution, so even a longer custom finding cannot consume them.
+        let filtered: Vec<Finding> = findings
+            .iter()
+            .filter(|finding| {
+                !passthrough
+                    .iter()
+                    .any(|(span, _)| span.start < finding.span.end && finding.span.start < span.end)
+            })
+            .cloned()
+            .collect();
+        let resolved = resolve_overlaps(&filtered);
         let mut kept = Vec::with_capacity(resolved.len());
         let mut seen = Vec::with_capacity(resolved.len());
         for finding in resolved {
@@ -232,9 +304,13 @@ impl Scrubber {
                 kept.push(finding);
             }
         }
-        let out = self
-            .vault
-            .scrub_with_spans(text, &kept, self.pending.as_mut())?;
+        let out = self.vault.scrub_with_spans_and_tokens(
+            text,
+            &kept,
+            self.pending.as_mut(),
+            &passthrough,
+            &reserved_tokens,
+        )?;
         // Disjoint field borrows: `recorder` mutably, `vault` immutably.
         if let Some(recorder) = self.recorder.as_mut() {
             for (original, category, ignored) in seen {

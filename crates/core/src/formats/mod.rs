@@ -52,7 +52,7 @@ pub fn scrub_stream<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<()> {
-    match format {
+    scrubber.atomic(|scrubber| match format {
         Format::Plain => plain::scrub_lines(scrubber, reader, writer),
         Format::Ndjson => json::scrub_ndjson(scrubber, reader, writer),
         Format::Csv => csv::scrub_csv(scrubber, reader, writer),
@@ -67,7 +67,7 @@ pub fn scrub_stream<R: BufRead, W: Write>(
             writer.flush()?;
             Ok(())
         }
-    }
+    })
 }
 
 /// Like `scrub_stream`, also returning where every placeholder sits in the

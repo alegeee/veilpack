@@ -74,7 +74,7 @@ impl Config {
 }
 
 impl Allowlist {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let empty = |list: &[String], what: &str| -> Result<()> {
             if list.iter().any(|v| v.trim().is_empty()) {
                 // An empty prefix would match every value: nothing scrubbed.
@@ -167,7 +167,9 @@ impl CustomDetector {
                         "custom rule {name}: empty pattern"
                     )));
                 }
-                let regex = RegexBuilder::new(&rule.pattern)
+                let source = crate::literal::compact_joined_patterns(&rule.pattern)
+                    .unwrap_or_else(|| rule.pattern.clone());
+                let regex = RegexBuilder::new(&source)
                     .size_limit(PATTERN_SIZE_LIMIT)
                     .build()
                     .map_err(|e| VeilError::Config(format!("custom rule {name}: {e}")))?;
