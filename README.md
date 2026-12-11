@@ -33,7 +33,7 @@ iban=[IBAN_1]
 | `PARTITA_IVA` | Italian VAT number, check digit validated, only when labelled or `IT`-prefixed |
 | `CARD` | `4111 1111 1111 1111`: Luhn-validated, known network prefix and length |
 | `PHONE` | `+39 347 123 4567`, `347-123-4567`; other shapes only after a label (`tel: 06 1234567`) |
-| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT VAT numbers, check digits validated |
+| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE, ES VAT numbers, check digits validated |
 
 Checksums keep false positives down: a random 11-digit number is not a
 `PARTITA_IVA`, and an IBAN with a wrong check digit is left alone.
@@ -110,8 +110,22 @@ $ echo $?
 ```
 
 `--check` writes nothing and never prints a value: one line per input with
-findings, on stderr. Exit code `0` = nothing found, `1` = something found,
-`2` = error. As a pre-commit hook, on the staged files:
+findings, on stderr. Add the exact, case-sensitive text `veil:ignore` to a
+line to exclude that line from the check. It applies only to `--check`;
+`veil scrub` and `veil session` still hide the whole line. Line numbers refer
+to the scrubbed output; they match input lines unless a custom rule hides a
+value containing a line break.
+
+Use `--report json` for one compact JSON document on stdout (warnings and
+errors remain on stderr):
+
+```console
+$ veil scrub --check --report json ./logs
+{"version":1,"checked":3,"inputs":[{"path":"logs/app.log","findings":[{"line":2,"label":"EMAIL"}],"ignored":1}],"failures":[],"totals":{"EMAIL":1}}
+```
+
+Exit code `0` = nothing found, `1` = something found, `2` = error. As a
+pre-commit hook, on the staged files:
 
 ```sh
 git diff --cached --name-only --diff-filter=ACM -z | xargs -0 -n1 veil scrub --check
@@ -220,10 +234,12 @@ Apple Silicon laptop, release build. Reproduce with
   and street addresses in free text are not detected.
 - Numbers under sensitive JSON fields are kept as numbers (not scrubbed).
 - Only UTF-8 input, except CSV cells, which fall back to Windows-1252.
-- No per-line size cap yet: a huge single line (e.g. a minified multi-MB
-  JSON dump with thousands of findings on one line) is processed in one go
-  and can use far more RAM than the file size. Split such files first,
-  e.g. `jq -c '.[]' dump.json > dump.ndjson`.
+- Plain text scans lines longer than 1 MiB in windows, so memory stays
+  bounded (a 160 MB one-line file peaks at about 46 MB). A cut never falls
+  inside a value; one value longer than 64 MiB is an error, not cut.
+- JSON and NDJSON still read each document whole. For a huge one-line JSON
+  dump, use `-f plain` (the JSON-aware rules for sensitive field names then
+  don't apply) or split it first, e.g. `jq -c '.[]' dump.json > dump.ndjson`.
 
 ## VeilPack Desktop (Coming Soon)
 

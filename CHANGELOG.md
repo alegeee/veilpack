@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0
+
+- `EU_VAT` now also covers PL, DK, FI, SE, LU, IE (2013+ shape) and ES
+  (DNI, NIE, CIF), each with its check-digit validator.
+- `veil scrub --check --report json` prints one JSON document on stdout:
+  paths, line numbers and labels, never a value.
+- `veil scrub --check` does not count findings on a line containing
+  `veil:ignore`. A normal scrub still hides them.
+- Plain text scans lines longer than 1 MiB in windows, so memory stays
+  bounded on huge one-line files. No cut falls inside a value; one value
+  longer than 64 MiB is an error.
+
 ## 0.4.0
 
 - Partially overlapping findings are merged into one placeholder covering

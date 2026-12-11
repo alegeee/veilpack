@@ -1,5 +1,7 @@
 //! EU/GDPR preset: IBAN (ISO 13616), Italian Codice Fiscale and Partita IVA,
-//! and VAT numbers of DE, FR, NL, BE, AT and PT (`EU_VAT`).
+//! and VAT numbers of DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE and ES
+//! (`EU_VAT`). Irish numbers in the pre-2013 shape (digit, letter, 5 digits,
+//! letter) are not detected.
 //!
 //! Every candidate is confirmed by its checksum, so random look-alikes are
 //! rejected. Built on the shared two-stage engine in `rules.rs`: inputs with
@@ -81,6 +83,48 @@ const RULES: &[RuleSpec] = &[
         pattern: r"\bPT ?[0-9]{9}\b",
         capture_group: None,
         validate: Some(valid_pt),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bPL ?[0-9]{10}\b",
+        capture_group: None,
+        validate: Some(valid_pl),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bDK ?[1-9][0-9]{7}\b",
+        capture_group: None,
+        validate: Some(valid_dk),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bFI ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_fi),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bSE ?[0-9]{10}01\b",
+        capture_group: None,
+        validate: Some(valid_se),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bLU ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_lu),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bIE ?[0-9]{7}[A-W][A-IW]?\b",
+        capture_group: None,
+        validate: Some(valid_ie),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bES ?[0-9A-Z][0-9]{7}[0-9A-Z]\b",
+        capture_group: None,
+        validate: Some(valid_es),
     },
 ];
 
@@ -357,6 +401,153 @@ fn valid_pt(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     (check == u32::from(d[8])).then_some(span)
 }
 
+/// Poland: weights 6,5,7,2,3,4,5,6,7; sum mod 11 is the last digit (10 is invalid).
+fn valid_pl(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<10>(input, &span)?;
+    let s: u32 = d[..9]
+        .iter()
+        .zip([6, 5, 7, 2, 3, 4, 5, 6, 7])
+        .map(|(&x, w)| u32::from(x) * w)
+        .sum();
+    (s % 11 < 10 && s % 11 == u32::from(d[9])).then_some(span)
+}
+
+/// Denmark: weights 2,7,6,5,4,3,2,1; the weighted sum is a multiple of 11.
+fn valid_dk(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let s: u32 = d
+        .iter()
+        .zip([2, 7, 6, 5, 4, 3, 2, 1])
+        .map(|(&x, w)| u32::from(x) * w)
+        .sum();
+    s.is_multiple_of(11).then_some(span)
+}
+
+/// Finland: weights 7,9,10,5,8,4,2; check = 11 - (sum mod 11), 0 when the
+/// remainder is 0, and a remainder of 1 is invalid.
+fn valid_fi(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let s: u32 = d[..7]
+        .iter()
+        .zip([7, 9, 10, 5, 8, 4, 2])
+        .map(|(&x, w)| u32::from(x) * w)
+        .sum();
+    let r = s % 11;
+    let check = if r == 0 {
+        0
+    } else if r == 1 {
+        return None;
+    } else {
+        11 - r
+    };
+    (check == u32::from(d[7])).then_some(span)
+}
+
+/// Sweden: Luhn over the 10-digit organisation number (the `01` suffix is fixed).
+fn valid_se(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<12>(input, &span)?;
+    let s: u32 = d[..10]
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let n = u32::from(x) * if i % 2 == 0 { 2 } else { 1 };
+            n / 10 + n % 10
+        })
+        .sum();
+    s.is_multiple_of(10).then_some(span)
+}
+
+/// Luxembourg: the first 6 digits mod 89 are the last 2.
+fn valid_lu(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    (number(&d[..6]) % 89 == number(&d[6..])).then_some(span)
+}
+
+/// Ireland (2013+ shape): 7 digits weighted 8..2, plus 9 × the optional
+/// second letter (A=1 … I=9, W=0); mod 23 gives the check letter.
+fn valid_ie(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let raw = input.get(span.clone())?.as_bytes();
+    let mut b = raw.get(2..)?;
+    b = b.strip_prefix(b" ").unwrap_or(b);
+    if b.len() < 8 || b.len() > 9 || !b[..7].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let second = if b.len() == 9 { b[8] } else { 0 };
+    if second != 0 && !matches!(second, b'A'..=b'I' | b'W') {
+        return None;
+    }
+    let mut s = 0u32;
+    for (i, &x) in b[..7].iter().enumerate() {
+        s += u32::from(x - b'0') * (8 - i as u32);
+    }
+    if second != 0 {
+        s += 9 * if second == b'W' {
+            0
+        } else {
+            u32::from(second - b'A' + 1)
+        };
+    }
+    (b"WABCDEFGHIJKLMNOPQRSTUV"[(s % 23) as usize] == b[7]).then_some(span)
+}
+
+/// Spain: a DNI (8 digits and a letter), a NIE (X/Y/Z, 7 digits, a letter),
+/// a K/L/M number (7 digits, a letter), or a CIF (entity letter, 7 digits and
+/// a control digit or letter, depending on the entity type).
+fn valid_es(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let raw = input.get(span.clone())?.as_bytes();
+    let mut b = raw.get(2..)?;
+    b = b.strip_prefix(b" ").unwrap_or(b);
+    if b.len() != 9 || !b[1..8].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let c = b[0];
+    let mid = &b[1..8];
+    let last = b[8];
+    const L: &[u8] = b"TRWAGMYFPDXBNJZSQVHLCKE";
+    let num = |xs: &[u8]| {
+        xs.iter().try_fold(0u64, |n, x| {
+            Some(n * 10 + u64::from(x.checked_sub(b'0').filter(|d| *d <= 9)?))
+        })
+    };
+    let valid = match c {
+        b'0'..=b'9' => num(&b[..8]).is_some_and(|n| L[(n % 23) as usize] == last),
+        b'X' | b'Y' | b'Z' => {
+            let lead = match c {
+                b'X' => 0u64,
+                b'Y' => 1u64,
+                _ => 2u64,
+            };
+            let n = lead * 10_000_000 + num(mid)?;
+            L[(n % 23) as usize] == last
+        }
+        b'K' | b'L' | b'M' => L[(num(mid)? % 23) as usize] == last,
+        _ if b"ABCDEFGHJNPQRSUVW".contains(&c) => {
+            let (mut even, mut odd) = (0u32, 0u32);
+            for (i, &x) in mid.iter().enumerate() {
+                let d = u32::from(x - b'0');
+                if [1, 3, 5].contains(&i) {
+                    even += d
+                } else {
+                    let v = 2 * d;
+                    odd += v / 10 + v % 10;
+                }
+            }
+            let ctl = (10 - (even + odd) % 10) % 10;
+            let digit = b'0' + ctl as u8;
+            let letter = b"JABCDEFGHI"[ctl as usize];
+            if b"ABEH".contains(&c) {
+                last == digit
+            } else if b"KPQSNW".contains(&c) {
+                last == letter
+            } else {
+                last == digit || last == letter
+            }
+        }
+        _ => false,
+    };
+    valid.then_some(span)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +735,18 @@ mod tests {
         "BE0428759497",   // Belgium
         "ATU13585627",    // Austria
         "PT501964843",    // Portugal
+        "PL5261040828",   // Poland
+        "DK13585628",     // Denmark
+        "FI01120389",     // Finland
+        "FI20774740",     // Finland
+        "SE556012579001", // Sweden
+        "LU20260743",     // Luxembourg
+        "IE6388047V",     // Ireland
+        "IE3668997OH",    // Ireland, with second letter
+        "ESA28015865",    // Spain, CIF with control digit
+        "ESB64717838",    // Spain, CIF
+        "ESX1234567L",    // Spain, NIE
+        "ES12345678Z",    // Spain, DNI
     ];
 
     #[test]
@@ -568,6 +771,17 @@ mod tests {
             "BE0428759498",
             "ATU13585628",
             "PT501964844",
+            "PL5261040829",
+            "DK13585629",
+            "FI01120388",
+            "SE556012579101",
+            "SE556012579002",
+            "LU20260744",
+            "IE6388047W",
+            "IE3668997OI",
+            "ESA28015866",
+            "ESX1234567M",
+            "ES12345678A",
         ] {
             assert!(found(bad).is_empty(), "{bad}");
         }

@@ -184,9 +184,21 @@ impl Scrubber {
     /// Detect and replace in one step. Placeholders stay consistent
     /// across calls because the same `Vault` is reused.
     pub fn scrub(&mut self, text: &str) -> Result<String> {
+        let detected = self.detect(text);
+        self.scrub_with_findings(text, &detected)
+    }
+
+    /// `scrub` with detector findings computed by the caller, e.g. over a
+    /// wider window than `text` (long plain-text lines). Literal placeholder
+    /// findings are still computed here, against the vault as it is now.
+    pub(crate) fn scrub_with_findings(
+        &mut self,
+        text: &str,
+        detected: &[Finding],
+    ) -> Result<String> {
         self.atomic(|s| {
             let mut findings = s.literal_findings(text);
-            findings.extend(s.detect(text));
+            findings.extend_from_slice(detected);
             s.scrub_findings(text, &findings)
         })
     }
