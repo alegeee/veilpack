@@ -29,12 +29,20 @@ fn run_with_stdin(mut cmd: Command, args: &[&str], stdin: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn veil");
-    child
+    let written = child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(stdin.as_bytes())
-        .expect("write stdin");
+        .write_all(stdin.as_bytes());
+    // veil may exit before reading stdin (a bad config fails first): a broken
+    // pipe then just means the input was not needed.
+    if let Err(err) = written {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "write stdin: {err}"
+        );
+    }
     child.wait_with_output().expect("wait veil")
 }
 
@@ -55,6 +63,99 @@ fn scrub_stdin_to_stdout() {
     let out = veil(&["scrub"], "login a@x.io from 10.0.0.9\n");
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "login [EMAIL_1] from [IP_1]\n");
+}
+
+#[test]
+fn check_reports_findings_without_values_or_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean = dir.path().join("clean.txt");
+    fs::write(&clean, "nothing sensitive here").unwrap();
+    let out = veil(&["scrub", "--check", path_str(&clean)], "");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+
+    fs::write(&clean, "contact a@x.io").unwrap();
+    let out = veil(&["scrub", "--check", path_str(&clean)], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out).trim(),
+        format!("{}: 1 item (1 EMAIL)", clean.display())
+    );
+    assert!(!stderr(&out).contains("a@x.io"));
+}
+
+#[test]
+fn check_stdin_and_conflicting_output() {
+    let out = veil(&["scrub", "--check"], "a@x.io");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(stderr(&out).contains("<stdin>: 1 item (1 EMAIL)"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("must-not-exist");
+    let out = veil(&["scrub", "--check", "-o", path_str(&output)], "");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!output.exists());
+}
+
+#[test]
+fn check_folder_reports_each_dirty_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("dirty.log"),
+        "ip 10.0.0.7 and 10.0.0.7, mail b@y.io",
+    )
+    .unwrap();
+    fs::write(dir.path().join("clean.log"), "all good").unwrap();
+    let out = veil(&["scrub", "--check", "--summary", path_str(dir.path())], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [
+            "dirty.log: 3 items (2 IP, 1 EMAIL)",
+            "veil: masked 3 items (2 IP, 1 EMAIL)"
+        ]
+    );
+    assert!(!err.contains("10.0.0.7") && !err.contains("b@y.io"));
+}
+
+#[test]
+fn check_honours_the_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("veil.toml");
+    fs::write(&config, "[allowlist]\nvalues = [\"10.0.0.7\"]\n").unwrap();
+    let out = veil(
+        &["scrub", "--check", "--config", path_str(&config)],
+        "ip 10.0.0.7",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("<stdin>"));
+}
+
+#[test]
+fn check_error_wins_over_findings() {
+    let out = veil(&["scrub", "--check", "-f", "json"], "{\"mail\": \"a@x.io\"");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!stderr(&out).contains("a@x.io"));
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.json"), "{\"mail\": \"a@x.io\"}").unwrap();
+    fs::write(dir.path().join("b.json"), "{broken").unwrap();
+    let out = veil(&["scrub", "--check", path_str(dir.path())], "");
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("a.json: 1 item (1 EMAIL)"), "{err}");
+    assert!(err.contains("failed: b.json"), "{err}");
+}
+
+#[test]
+fn scrub_without_check_keeps_exit_code_1_on_error() {
+    let out = veil(&["scrub", "-f", "json"], "{broken");
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]

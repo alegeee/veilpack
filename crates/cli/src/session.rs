@@ -65,7 +65,7 @@ pub fn run(
     if path.is_some() {
         scrub_target(&mut lock(shared), path, output, format)?;
         if summary {
-            eprintln!("{}", crate::summary_line(&lock(shared)));
+            eprintln!("{}", crate::summary_line(&lock(shared).counts()));
         }
     }
     eprintln!(

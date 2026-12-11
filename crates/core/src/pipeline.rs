@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{Allowlist, Config, CustomDetector};
 use crate::detector::{Category, Detector, Finding};
-use crate::detectors::{EntropyDetector, EuGdprDetector, RegexDetector};
+use crate::detectors::{EntropyDetector, EuGdprDetector, PiiDetector, RegexDetector};
 use crate::error::{Result, VeilError};
 use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
 
@@ -36,6 +36,7 @@ fn default_detectors() -> Result<Vec<Box<dyn Detector>>> {
     Ok(vec![
         Box::new(RegexDetector::new()?),
         Box::new(EuGdprDetector::new()?),
+        Box::new(PiiDetector::new()?),
         Box::new(EntropyDetector::new()),
     ])
 }
@@ -561,5 +562,44 @@ mod tests {
         flag.store(false, Ordering::Relaxed);
         let (out, _) = s.commit(NONE, job(Format::Plain, "b@x.io")).unwrap();
         assert_eq!(out, "[EMAIL_2]");
+    }
+
+    fn dictionary_scrubber(advanced: &str) -> Scrubber {
+        let term =
+            crate::literal::patterns(&[("Mario Rossi", crate::literal::LiteralOptions::default())])
+                .unwrap();
+        let toml = format!(
+            "[[custom_rules]]\nname = \"CLIENT\"\npattern = '{term}'\n\
+             [[custom_rules]]\nname = \"ADV\"\npattern = '{advanced}'\n"
+        );
+        Scrubber::from_config(&Config::from_toml(&toml).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_rule_starting_inside_a_term_leaves_no_part_of_it_in_clear() {
+        let mut s = dictionary_scrubber(r"Rossi\s+\p{L}+");
+        let input = "cliente Mario Rossi Bianchi, ok";
+        let out = s.scrub(input).unwrap();
+        for word in ["Mario", "Rossi", "Bianchi"] {
+            assert!(!out.contains(word), "{word} in {out:?}");
+        }
+        assert_eq!(out, "cliente [ADV_1], ok");
+        assert_eq!(s.vault().rehydrate(&out).unwrap(), input);
+    }
+
+    #[test]
+    fn merged_finding_crossing_a_passthrough_token_round_trips() {
+        let mut s = dictionary_scrubber(r"1\]\s+Bianchi");
+        let first = s.scrub("Mario Rossi").unwrap();
+        assert_eq!(first, "[CLIENT_1]");
+        s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+        let input = "answer: [CLIENT_1] Bianchi and [CLIENT_1]";
+        let out = s.scrub(input).unwrap();
+        assert!(!out.contains("Bianchi"), "{out:?}");
+        assert!(out.ends_with(" and [CLIENT_1]"), "{out:?}");
+        assert_eq!(
+            s.vault().rehydrate(&out).unwrap(),
+            "answer: [CLIENT_1] Bianchi and Mario Rossi"
+        );
     }
 }

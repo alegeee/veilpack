@@ -1,11 +1,12 @@
 //! Resolve "what to scrub" (stdin, a file, a folder) and "where to write it".
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use veil_core::{Format, Scrubber, scrub_stream, walk};
+use veil_core::{Category, Format, Scrubber, scrub_stream, walk};
 
 pub type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -153,4 +154,115 @@ fn is_inside(inner: &Path, outer: &Path) -> CliResult<bool> {
 
 fn with_path(err: io::Error, path: &Path) -> io::Error {
     io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
+/// Result of `veil scrub --check`: per-category totals over all inputs, and
+/// how many inputs could not be read.
+#[derive(Default)]
+pub struct CheckReport {
+    pub totals: BTreeMap<Category, usize>,
+    pub failures: usize,
+}
+
+/// `--check`: run the normal scrub pipeline into a sink, so the verdict is
+/// the one a real scrub would give, and report only paths, counts and labels.
+/// Each input is counted on its own; nothing is written anywhere.
+pub fn check_target(
+    scrubber: &mut Scrubber,
+    path: Option<&Path>,
+    format: Option<Format>,
+) -> CliResult<CheckReport> {
+    let mut report = CheckReport::default();
+    match path {
+        None => check_one(
+            scrubber,
+            &mut report,
+            "<stdin>",
+            Format::Plain,
+            format,
+            || Ok(Box::new(io::stdin().lock())),
+        ),
+        Some(p) if p == Path::new("-") => check_one(
+            scrubber,
+            &mut report,
+            "<stdin>",
+            Format::Plain,
+            format,
+            || Ok(Box::new(io::stdin().lock())),
+        ),
+        Some(p) if p.is_dir() => {
+            let walk = walk(p)?;
+            for err in &walk.errors {
+                eprintln!("warning: {err}");
+            }
+            for file in &walk.files {
+                let name = file.strip_prefix(p).unwrap_or(file).display().to_string();
+                check_file(scrubber, &mut report, &name, file, format);
+            }
+        }
+        Some(p) => check_file(scrubber, &mut report, &p.display().to_string(), p, format),
+    }
+    Ok(report)
+}
+
+fn check_file(
+    scrubber: &mut Scrubber,
+    report: &mut CheckReport,
+    name: &str,
+    path: &Path,
+    format: Option<Format>,
+) {
+    check_one(
+        scrubber,
+        report,
+        name,
+        Format::from_path(path),
+        format,
+        || {
+            let file = File::open(path).map_err(|e| with_path(e, path))?;
+            Ok(Box::new(BufReader::new(file)))
+        },
+    );
+}
+
+fn check_one(
+    scrubber: &mut Scrubber,
+    report: &mut CheckReport,
+    name: &str,
+    guessed: Format,
+    format: Option<Format>,
+    open: impl FnOnce() -> CliResult<Box<dyn io::BufRead>>,
+) {
+    scrubber.clear_vault();
+    let result = open().and_then(|reader| {
+        scrub_stream(scrubber, format.unwrap_or(guessed), reader, io::sink())?;
+        Ok(())
+    });
+    if let Err(err) = result {
+        report.failures += 1;
+        eprintln!("failed: {name}: {err}");
+        return;
+    }
+    let counts = scrubber.counts();
+    if counts.is_empty() {
+        return;
+    }
+    for (category, n) in &counts {
+        *report.totals.entry(*category).or_default() += n;
+    }
+    eprintln!("{name}: {}", count_text(&counts));
+}
+
+/// `3 items (2 EMAIL, 1 IP)`: counts and labels only, never a value.
+pub fn count_text(counts: &[(Category, usize)]) -> String {
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    let noun = if total == 1 { "item" } else { "items" };
+    if counts.is_empty() {
+        return format!("{total} {noun}");
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(category, n)| format!("{n} {}", category.label()))
+        .collect();
+    format!("{total} {noun} ({})", parts.join(", "))
 }
