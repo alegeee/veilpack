@@ -40,6 +40,11 @@ struct ScrubArgs {
     path: Option<PathBuf>,
     #[command(flatten)]
     common: CommonArgs,
+    /// Only check: write nothing, print `path: N items (labels)` to stderr for
+    /// each input with findings (never a value). Exit code 0 = nothing found,
+    /// 1 = something found, 2 = error. For pre-commit hooks and CI.
+    #[arg(long, conflicts_with = "output")]
+    check: bool,
 }
 
 #[derive(Args)]
@@ -101,21 +106,18 @@ fn load_config(common: &CommonArgs) -> CliResult<Option<Config>> {
 }
 
 /// `veil: masked 12 items (5 EMAIL, 4 IP, 3 API_KEY)`.
-fn summary_line(scrubber: &Scrubber) -> String {
-    let counts = scrubber.counts();
-    let total: usize = counts.iter().map(|(_, n)| n).sum();
-    let noun = if total == 1 { "item" } else { "items" };
-    if counts.is_empty() {
-        return format!("veil: masked {total} {noun}");
-    }
-    let parts: Vec<String> = counts
-        .iter()
-        .map(|(category, n)| format!("{n} {}", category.label()))
-        .collect();
-    format!("veil: masked {total} {noun} ({})", parts.join(", "))
+fn summary_line(counts: &[(veil_core::Category, usize)]) -> String {
+    format!("veil: masked {}", target::count_text(counts))
 }
 
-fn run(cli: Cli) -> CliResult<()> {
+/// What a successful run found, for the exit code of `--check`.
+enum Outcome {
+    Done,
+    Clean,
+    Found,
+}
+
+fn run(cli: Cli) -> CliResult<Outcome> {
     let common = match &cli.command {
         Command::Scrub(args) => &args.common,
         Command::Session(args) => &args.common,
@@ -127,6 +129,28 @@ fn run(cli: Cli) -> CliResult<()> {
     let summary = common.summary;
     match cli.command {
         Command::Scrub(args) => {
+            if args.check {
+                let report = target::check_target(
+                    &mut scrubber,
+                    args.path.as_deref(),
+                    args.common.format.map(Into::into),
+                )?;
+                if summary {
+                    // Same order as the per-input lines: most frequent first.
+                    let mut totals: Vec<_> = report.totals.iter().map(|(c, n)| (*c, *n)).collect();
+                    totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label().cmp(b.0.label())));
+                    eprintln!("{}", summary_line(&totals));
+                }
+                // An error wins over findings: the check did not see everything.
+                if report.failures > 0 {
+                    return Err(format!("{} input(s) could not be checked", report.failures).into());
+                }
+                return Ok(if report.totals.is_empty() {
+                    Outcome::Clean
+                } else {
+                    Outcome::Found
+                });
+            }
             let result = target::scrub_target(
                 &mut scrubber,
                 args.path.as_deref(),
@@ -135,9 +159,9 @@ fn run(cli: Cli) -> CliResult<()> {
             );
             // Also after a partial failure (e.g. one file of a folder): it says what was done.
             if summary {
-                eprintln!("{}", summary_line(&scrubber));
+                eprintln!("{}", summary_line(&scrubber.counts()));
             }
-            result
+            result.map(|()| Outcome::Done)
         }
         Command::Session(args) => {
             let shared = std::sync::Arc::new(std::sync::Mutex::new(scrubber));
@@ -149,6 +173,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 args.common.format.map(Into::into),
                 summary,
             )
+            .map(|()| Outcome::Done)
         }
     }
 }
@@ -174,11 +199,15 @@ impl From<FormatArg> for Format {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let cli = Cli::parse();
+    let check = matches!(&cli.command, Command::Scrub(args) if args.check);
+    match run(cli) {
+        Ok(Outcome::Done | Outcome::Clean) => ExitCode::SUCCESS,
+        Ok(Outcome::Found) => ExitCode::from(1),
         Err(err) => {
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            // `--check` keeps 1 for "found", so an error must be told apart.
+            ExitCode::from(if check { 2 } else { 1 })
         }
     }
 }
