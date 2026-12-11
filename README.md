@@ -234,10 +234,12 @@ Apple Silicon laptop, release build. Reproduce with
   and street addresses in free text are not detected.
 - Numbers under sensitive JSON fields are kept as numbers (not scrubbed).
 - Only UTF-8 input, except CSV cells, which fall back to Windows-1252.
-- No per-line size cap yet: a huge single line (e.g. a minified multi-MB
-  JSON dump with thousands of findings on one line) is processed in one go
-  and can use far more RAM than the file size. Split such files first,
-  e.g. `jq -c '.[]' dump.json > dump.ndjson`.
+- Plain text scans lines longer than 1 MiB in windows, so memory stays
+  bounded (a 160 MB one-line file peaks at about 46 MB). A cut never falls
+  inside a value; one value longer than 64 MiB is an error, not cut.
+- JSON and NDJSON still read each document whole. For a huge one-line JSON
+  dump, use `-f plain` (the JSON-aware rules for sensitive field names then
+  don't apply) or split it first, e.g. `jq -c '.[]' dump.json > dump.ndjson`.
 
 ## VeilPack Desktop (Coming Soon)
 
