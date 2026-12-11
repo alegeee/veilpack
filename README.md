@@ -33,7 +33,7 @@ iban=[IBAN_1]
 | `PARTITA_IVA` | Italian VAT number, check digit validated, only when labelled or `IT`-prefixed |
 | `CARD` | `4111 1111 1111 1111`: Luhn-validated, known network prefix and length |
 | `PHONE` | `+39 347 123 4567`, `347-123-4567`; other shapes only after a label (`tel: 06 1234567`) |
-| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT VAT numbers, check digits validated |
+| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE, ES VAT numbers, check digits validated |
 
 Checksums keep false positives down: a random 11-digit number is not a
 `PARTITA_IVA`, and an IBAN with a wrong check digit is left alone.
