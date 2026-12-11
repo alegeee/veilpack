@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- Partially overlapping findings are merged into one placeholder covering
+  all of them. Before, the longer one won and the rest of the shorter one
+  stayed in clear (a rule starting inside a dictionary term).
+- Added `CARD` (Luhn + network), `PHONE` (international, Italian mobile,
+  labelled) and `EU_VAT` (DE, FR, NL, BE, AT, PT, check digits) detectors,
+  in the new `PiiDetector` and in `EuGdprDetector`.
+- Added `veil scrub --check`: no output, counts on stderr, exit code
+  0 clean / 1 found / 2 error.
+- **Breaking:** `resolve_overlaps` merges partial overlaps instead of
+  dropping the shorter finding.
+- **Breaking:** `CARD`, `PHONE` and `EU_VAT` are built-in labels: a config
+  with a custom rule of that name is now rejected.
+
 ## 0.3.0
 
 - Added opt-in placeholder passthrough. `Replacement` now has a
@@ -13,5 +28,3 @@
 - Streams keep vault entries created before a write or input error, so
   placeholders already present in partial output are never reused.
 - The CLI keeps the default `Escape` policy.
-- CARD and PHONE detectors were not added; no additional built-in labels were
-  reserved in this release.

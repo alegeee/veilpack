@@ -31,9 +31,15 @@ iban=[IBAN_1]
 | `IBAN` | checksum-validated (mod-97), country-specific length |
 | `CODICE_FISCALE` | Italian tax code, check letter and omocodia validated |
 | `PARTITA_IVA` | Italian VAT number, check digit validated, only when labelled or `IT`-prefixed |
+| `CARD` | `4111 1111 1111 1111`: Luhn-validated, known network prefix and length |
+| `PHONE` | `+39 347 123 4567`, `347-123-4567`; other shapes only after a label (`tel: 06 1234567`) |
+| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT VAT numbers, check digits validated |
 
 Checksums keep false positives down: a random 11-digit number is not a
 `PARTITA_IVA`, and an IBAN with a wrong check digit is left alone.
+
+When two findings overlap, they become one placeholder covering both, so no
+part of either is left in clear.
 
 ## Install
 
@@ -93,6 +99,23 @@ $ echo '{"user":{"email":"anna@example.org","password":"Tr0ub4dor&3"},"vat":"012
 
 Formats: `plain`, `json`, `ndjson`, `csv` (`.tsv` too), guessed from the file
 extension or set with `-f`.
+
+### Check only (CI, pre-commit)
+
+```console
+$ veil scrub --check ./logs
+app.log: 3 items (2 IP, 1 EMAIL)
+$ echo $?
+1
+```
+
+`--check` writes nothing and never prints a value: one line per input with
+findings, on stderr. Exit code `0` = nothing found, `1` = something found,
+`2` = error. As a pre-commit hook, on the staged files:
+
+```sh
+git diff --cached --name-only --diff-filter=ACM -z | xargs -0 -n1 veil scrub --check
+```
 
 ### Session: scrub, ask the AI, rehydrate
 
