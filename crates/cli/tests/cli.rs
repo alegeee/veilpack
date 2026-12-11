@@ -86,6 +86,79 @@ fn check_reports_findings_without_values_or_stdout() {
 }
 
 #[test]
+fn check_ignore_marker_and_json_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mail.log");
+    fs::write(&file, "a@x.io\nclean\nb@y.io # veil:ignore\n").unwrap();
+    let out = veil(&["scrub", "--check", path_str(&file)], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("1 item (1 EMAIL), 1 ignored"));
+    let only_ignored = dir.path().join("only.log");
+    fs::write(
+        &only_ignored,
+        "clean\na@x.io # veil:ignore\nb@y.io # veil:ignore\n",
+    )
+    .unwrap();
+    let out = veil(&["scrub", "--check", path_str(&only_ignored)], "");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stderr(&out).contains("2 ignored"));
+    let out = veil(&["scrub", path_str(&file)], "");
+    assert_eq!(stdout(&out), "[EMAIL_1]\nclean\n[EMAIL_2] # veil:ignore\n");
+
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("clean.log"), "all good").unwrap();
+    fs::write(folder.path().join("dirty.log"), "first\na@x.io\n").unwrap();
+    let out = veil(
+        &[
+            "scrub",
+            "--check",
+            "--report",
+            "json",
+            path_str(folder.path()),
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["checked"], 2);
+    assert_eq!(doc["inputs"][0]["findings"][0]["line"], 2);
+    assert_eq!(doc["inputs"][0]["findings"][0]["label"], "EMAIL");
+    assert_eq!(doc["inputs"].as_array().unwrap().len(), 1);
+    assert!(!stdout(&out).contains("a@x.io") && !stderr(&out).contains("a@x.io"));
+    let pretty = veil(
+        &["scrub", "--check", "--report", "json", "-f", "json"],
+        "{\n  \"email\": \"a@x.io\"\n}",
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&pretty.stdout).unwrap();
+    assert_eq!(doc["inputs"][0]["findings"][0]["line"], 2);
+    let bad = veil(
+        &["scrub", "--check", "--report", "json", "-f", "json"],
+        "{broken",
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    let doc: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(doc["failures"].as_array().unwrap().len(), 1);
+    let rejected = veil(&["scrub", "--report", "json"], "");
+    assert_eq!(rejected.status.code(), Some(2));
+}
+
+#[test]
+fn check_json_report_counts_stdin_as_one_input() {
+    let out = veil(
+        &["scrub", "--check", "--report", "json"],
+        "x\nmail a@x.io\n",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["checked"], 1);
+    assert_eq!(doc["inputs"][0]["path"], "<stdin>");
+    assert_eq!(doc["inputs"][0]["findings"][0]["line"], 2);
+    assert_eq!(doc["totals"]["EMAIL"], 1);
+    assert!(stderr(&out).is_empty(), "no per-input line in json mode");
+}
+
+#[test]
 fn check_stdin_and_conflicting_output() {
     let out = veil(&["scrub", "--check"], "a@x.io");
     assert_eq!(out.status.code(), Some(1));

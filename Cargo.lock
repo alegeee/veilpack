@@ -672,6 +672,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "same-file",
+ "serde_json",
  "tempfile",
  "veil-core",
  "zeroize",

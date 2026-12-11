@@ -110,8 +110,22 @@ $ echo $?
 ```
 
 `--check` writes nothing and never prints a value: one line per input with
-findings, on stderr. Exit code `0` = nothing found, `1` = something found,
-`2` = error. As a pre-commit hook, on the staged files:
+findings, on stderr. Add the exact, case-sensitive text `veil:ignore` to a
+line to exclude that line from the check. It applies only to `--check`;
+`veil scrub` and `veil session` still hide the whole line. Line numbers refer
+to the scrubbed output; they match input lines unless a custom rule hides a
+value containing a line break.
+
+Use `--report json` for one compact JSON document on stdout (warnings and
+errors remain on stderr):
+
+```console
+$ veil scrub --check --report json ./logs
+{"version":1,"checked":3,"inputs":[{"path":"logs/app.log","findings":[{"line":2,"label":"EMAIL"}],"ignored":1}],"failures":[],"totals":{"EMAIL":1}}
+```
+
+Exit code `0` = nothing found, `1` = something found, `2` = error. As a
+pre-commit hook, on the staged files:
 
 ```sh
 git diff --cached --name-only --diff-filter=ACM -z | xargs -0 -n1 veil scrub --check

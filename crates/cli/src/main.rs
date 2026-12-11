@@ -43,8 +43,20 @@ struct ScrubArgs {
     /// Only check: write nothing, print `path: N items (labels)` to stderr for
     /// each input with findings (never a value). Exit code 0 = nothing found,
     /// 1 = something found, 2 = error. For pre-commit hooks and CI.
+    /// Findings on a line containing `veil:ignore` are not counted; this
+    /// applies only to `--check`, a normal scrub still hides them.
     #[arg(long, conflicts_with = "output")]
     check: bool,
+    /// With `--check`: `text` (stderr lines) or `json` (one document on
+    /// stdout with paths, line numbers and labels).
+    #[arg(long, value_enum, default_value = "text", requires = "check")]
+    report: ReportArg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportArg {
+    Text,
+    Json,
 }
 
 #[derive(Args)]
@@ -134,7 +146,11 @@ fn run(cli: Cli) -> CliResult<Outcome> {
                     &mut scrubber,
                     args.path.as_deref(),
                     args.common.format.map(Into::into),
+                    args.report == ReportArg::Text,
                 )?;
+                if args.report == ReportArg::Json {
+                    println!("{}", target::json_report(&report));
+                }
                 if summary {
                     // Same order as the per-input lines: most frequent first.
                     let mut totals: Vec<_> = report.totals.iter().map(|(c, n)| (*c, *n)).collect();
@@ -142,8 +158,9 @@ fn run(cli: Cli) -> CliResult<Outcome> {
                     eprintln!("{}", summary_line(&totals));
                 }
                 // An error wins over findings: the check did not see everything.
-                if report.failures > 0 {
-                    return Err(format!("{} input(s) could not be checked", report.failures).into());
+                if !report.failures.is_empty() {
+                    let n = report.failures.len();
+                    return Err(format!("{n} input(s) could not be checked").into());
                 }
                 return Ok(if report.totals.is_empty() {
                     Outcome::Clean
