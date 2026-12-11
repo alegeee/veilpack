@@ -1,4 +1,5 @@
-//! EU/GDPR preset: IBAN (ISO 13616), Italian Codice Fiscale and Partita IVA.
+//! EU/GDPR preset: IBAN (ISO 13616), Italian Codice Fiscale and Partita IVA,
+//! and VAT numbers of DE, FR, NL, BE, AT and PT (`EU_VAT`).
 //!
 //! Every candidate is confirmed by its checksum, so random look-alikes are
 //! rejected. Built on the shared two-stage engine in `rules.rs`: inputs with
@@ -44,6 +45,42 @@ const RULES: &[RuleSpec] = &[
         pattern: r"\bIT\s?([0-9]{11})\b",
         capture_group: Some(1),
         validate: Some(valid_partita_iva),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bDE ?[1-9][0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_de),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bFR ?[0-9]{11}\b",
+        capture_group: None,
+        validate: Some(valid_fr),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bNL ?[0-9]{9}B[0-9]{2}\b",
+        capture_group: None,
+        validate: Some(valid_nl),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bBE ?[01][0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_be),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bAT ?U[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_at),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bPT ?[0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_pt),
     },
 ];
 
@@ -227,6 +264,99 @@ pub(crate) fn valid_partita_iva(input: &str, span: Range<usize>) -> Option<Range
     (sum % 10 == 0).then_some(span)
 }
 
+/// The `N` ASCII digits of a VAT candidate (the country prefix and `U`/`B`
+/// letters hold none), or `None` if it has a different number of digits.
+fn vat_digits<const N: usize>(input: &str, span: &Range<usize>) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    let mut n = 0;
+    for b in input.get(span.clone())?.bytes().filter(u8::is_ascii_digit) {
+        *out.get_mut(n)? = b - b'0';
+        n += 1;
+    }
+    (n == N).then_some(out)
+}
+
+fn number(digits: &[u8]) -> u64 {
+    digits.iter().fold(0, |n, &d| n * 10 + u64::from(d))
+}
+
+/// Germany: ISO 7064 MOD 11,10 over the first 8 digits gives the 9th.
+fn valid_de(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<9>(input, &span)?;
+    let mut p = 10u32;
+    for &x in &d[..8] {
+        let s = match (u32::from(x) + p) % 10 {
+            0 => 10,
+            s => s,
+        };
+        p = (2 * s) % 11;
+    }
+    ((11 - p) % 10 == u32::from(d[8])).then_some(span)
+}
+
+/// France: numeric key = (12 + 3 × (SIREN mod 97)) mod 97.
+fn valid_fr(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<11>(input, &span)?;
+    ((12 + 3 * (number(&d[2..]) % 97)) % 97 == number(&d[..2])).then_some(span)
+}
+
+/// Netherlands: the 9 digits pass mod 11 (weights 9..2, then -1), or the
+/// whole `NL...B..` passes ISO 7064 mod 97 (sole-trader numbers since 2020).
+fn valid_nl(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<11>(input, &span)?;
+    let weighted: u32 = d[..8]
+        .iter()
+        .zip((2..=9u32).rev())
+        .map(|(&x, w)| u32::from(x) * w)
+        .sum();
+    // `- d[8]` taken mod 11 is `+ 10 * d[8]`.
+    let mod11 = (weighted + 10 * u32::from(d[8])).is_multiple_of(11);
+    let mut rem = 0u32;
+    for b in input.get(span.clone())?.bytes().filter(|b| *b != b' ') {
+        rem = match b {
+            b'0'..=b'9' => (rem * 10 + u32::from(b - b'0')) % 97,
+            b'A'..=b'Z' => (rem * 100 + u32::from(b - b'A' + 10)) % 97,
+            _ => return None,
+        };
+    }
+    (mod11 || rem == 1).then_some(span)
+}
+
+/// Belgium: 97 - (first 8 digits mod 97) = last 2 digits.
+fn valid_be(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<10>(input, &span)?;
+    (97 - number(&d[..8]) % 97 == number(&d[8..])).then_some(span)
+}
+
+/// Austria: `U` + 7 digits weighted 1,2,1,... (digit sums) + check digit.
+fn valid_at(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let s: u32 = d[..7]
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let v = u32::from(x) * if i % 2 == 0 { 1 } else { 2 };
+            v / 10 + v % 10
+        })
+        .sum();
+    ((10 - (s + 4) % 10) % 10 == u32::from(d[7])).then_some(span)
+}
+
+/// Portugal: weights 9..2 on the first 8 digits; 11 - (sum mod 11), 10 and 11 -> 0.
+fn valid_pt(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<9>(input, &span)?;
+    let s: u32 = d[..8]
+        .iter()
+        .zip((2..=9u32).rev())
+        .map(|(&x, w)| u32::from(x) * w)
+        .sum();
+    let check = match 11 - s % 11 {
+        10 | 11 => 0,
+        r => r,
+    };
+    (check == u32::from(d[8])).then_some(span)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +531,50 @@ mod tests {
     fn partita_iva_bad_checksum_or_all_zeros_rejected() {
         assert!(found("P.IVA 01234567890").is_empty());
         assert!(found("P.IVA 00000000000").is_empty()); // passes Luhn, but invalid
+    }
+
+    // ----- EU VAT -----
+
+    /// Public example numbers, cross-checked with an independent implementation.
+    const VATS: &[&str] = &[
+        "DE136695976",    // Germany, MOD 11,10
+        "FR40303265045",  // France, numeric key
+        "NL004495445B01", // Netherlands, mod 11
+        "NL000459302B10", // Netherlands, mod 97 (2020 scheme), fails mod 11
+        "BE0428759497",   // Belgium
+        "ATU13585627",    // Austria
+        "PT501964843",    // Portugal
+    ];
+
+    #[test]
+    fn eu_vat_found_with_and_without_space() {
+        for vat in VATS {
+            assert_eq!(found(&format!("VAT {vat}.")), vec![(Category::EuVat, *vat)]);
+            let spaced = format!("{} {}", &vat[..2], &vat[2..]);
+            assert_eq!(
+                found(&format!("id: {spaced}")),
+                vec![(Category::EuVat, spaced.as_str())]
+            );
+        }
+    }
+
+    #[test]
+    fn eu_vat_wrong_check_digit_or_lowercase_rejected() {
+        for bad in [
+            "DE136695977",
+            "FR41303265045",
+            "NL004495446B01",
+            "NL000459302B11",
+            "BE0428759498",
+            "ATU13585628",
+            "PT501964844",
+        ] {
+            assert!(found(bad).is_empty(), "{bad}");
+        }
+        for vat in VATS {
+            assert!(found(&vat.to_lowercase()).is_empty(), "{vat}");
+            assert!(found(&format!("X{vat}")).is_empty(), "{vat} inside a word");
+        }
     }
 
     // ----- end to end -----

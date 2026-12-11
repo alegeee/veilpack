@@ -12,7 +12,7 @@
 //! placeholder. Either way every `[LABEL_N]` in the output maps back exactly.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -68,43 +68,48 @@ fn priority(category: Category) -> u8 {
     match category {
         // Explicit user rules win ties against every built-in heuristic.
         Category::Custom(_) => 6,
-        Category::Iban | Category::CodiceFiscale | Category::PartitaIva => 5,
+        Category::Iban
+        | Category::CodiceFiscale
+        | Category::PartitaIva
+        | Category::Card
+        | Category::EuVat => 5,
         Category::UrlCredentials => 4,
         Category::ApiKey => 3,
         Category::Email => 2,
         Category::IpAddress => 1,
+        Category::Phone => 1,
         Category::Secret => 0,
     }
 }
 
-/// Turn possibly-overlapping findings into a non-overlapping list, sorted by position.
-///
-/// Rule (greedy): longer span wins; equal length -> higher `priority`;
-/// still equal -> earlier start. Empty spans are dropped.
-/// Runs in O(n log n), so it scales to files with many findings.
+/// Merge transitively overlapping findings into one placeholder span.
+/// The category comes from the longest finding, then priority, then earlier start.
+/// Empty spans are dropped; touching spans stay separate. Runs in O(n log n).
 pub fn resolve_overlaps(findings: &[Finding]) -> Vec<Finding> {
     let mut candidates: Vec<&Finding> = findings.iter().filter(|f| !f.span.is_empty()).collect();
-    candidates.sort_by(|a, b| {
-        b.span
-            .len()
-            .cmp(&a.span.len())
-            .then_with(|| priority(b.category).cmp(&priority(a.category)))
-            .then_with(|| a.span.start.cmp(&b.span.start))
-    });
-
-    // Accepted findings, keyed by start. They never overlap each other, so the
-    // only one that could collide with `f` is the last one starting before `f` ends.
-    let mut kept: BTreeMap<usize, Finding> = BTreeMap::new();
-    for f in candidates {
-        let collides = kept
-            .range(..f.span.end)
-            .next_back()
-            .is_some_and(|(_, k)| k.span.end > f.span.start);
-        if !collides {
-            kept.insert(f.span.start, f.clone());
+    candidates.sort_by_key(|f| (f.span.start, f.span.end));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < candidates.len() {
+        let first = candidates[i];
+        let (start, mut end, mut winner) = (first.span.start, first.span.end, first);
+        i += 1;
+        while i < candidates.len() && candidates[i].span.start < end {
+            let f = candidates[i];
+            end = end.max(f.span.end);
+            let better = f.span.len() > winner.span.len()
+                || (f.span.len() == winner.span.len()
+                    && (priority(f.category) > priority(winner.category)
+                        || (priority(f.category) == priority(winner.category)
+                            && f.span.start < winner.span.start)));
+            if better {
+                winner = f;
+            }
+            i += 1;
         }
+        out.push(Finding::new(start..end, winner.category));
     }
-    kept.into_values().collect()
+    out
 }
 
 /// One replacement made by a scrub: where its placeholder sits in the OUTPUT.
@@ -565,10 +570,91 @@ mod tests {
     }
 
     #[test]
-    fn partial_overlap_keeps_only_the_longer() {
+    fn partial_overlap_merges_union_and_uses_longer_category() {
         let a = Finding::new(0..8, Category::Email);
         let b = Finding::new(5..20, Category::Secret);
-        assert_eq!(resolve_overlaps(&[a, b.clone()]), vec![b]);
+        assert_eq!(
+            resolve_overlaps(&[a, b]),
+            vec![Finding::new(0..20, Category::Secret)]
+        );
+    }
+
+    #[test]
+    fn overlap_chains_merge_transitively() {
+        let fs = [
+            Finding::new(0..5, Category::Email),
+            Finding::new(4..9, Category::IpAddress),
+            Finding::new(8..12, Category::Secret),
+        ];
+        assert_eq!(
+            resolve_overlaps(&fs),
+            vec![Finding::new(0..12, Category::Email)]
+        );
+    }
+
+    #[test]
+    fn equal_length_partial_overlap_uses_priority_then_earlier_start() {
+        let a = Finding::new(0..6, Category::Email);
+        let b = Finding::new(4..10, Category::Secret);
+        assert_eq!(
+            resolve_overlaps(&[a, b]),
+            vec![Finding::new(0..10, Category::Email)]
+        );
+    }
+
+    #[test]
+    fn touching_spans_stay_separate() {
+        let a = Finding::new(0..5, Category::Email);
+        let b = Finding::new(5..9, Category::IpAddress);
+        assert_eq!(resolve_overlaps(&[b.clone(), a.clone()]), vec![a, b]);
+    }
+
+    #[test]
+    fn nested_spans_keep_the_outer_one() {
+        let outer = Finding::new(2..20, Category::Secret);
+        let inner = Finding::new(5..9, Category::Iban);
+        assert_eq!(resolve_overlaps(&[inner, outer.clone()]), vec![outer]);
+    }
+
+    #[test]
+    fn many_findings_resolve_quickly() {
+        // 100 000 findings, half of them overlapping their neighbour.
+        let fs: Vec<Finding> = (0..100_000)
+            .map(|i| {
+                Finding::new(
+                    i * 10..i * 10 + if i % 2 == 0 { 12 } else { 5 },
+                    Category::Email,
+                )
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let merged = resolve_overlaps(&fs);
+        assert_eq!(merged.len(), 50_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn randomized_merges_cover_exactly_the_input_union() {
+        let mut seed = 7u64;
+        for _ in 0..10_000 {
+            let mut fs = Vec::new();
+            for _ in 0..(seed as usize % 18) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let start = seed as usize % 200;
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let end = (start + seed as usize % 30).min(200);
+                fs.push(Finding::new(start..end, Category::Email));
+            }
+            let merged = resolve_overlaps(&fs);
+            for pair in merged.windows(2) {
+                assert!(pair[0].span.end <= pair[1].span.start);
+            }
+            for byte in 0..200 {
+                let before = fs.iter().any(|f| f.span.contains(&byte));
+                let after = merged.iter().any(|f| f.span.contains(&byte));
+                assert_eq!(before, after);
+            }
+        }
     }
 
     #[test]

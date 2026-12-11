@@ -28,6 +28,12 @@ pub enum Category {
     CodiceFiscale,
     /// Italian VAT number.
     PartitaIva,
+    /// Payment card number (Luhn + known network).
+    Card,
+    /// Phone number: international, Italian mobile, or after a label.
+    Phone,
+    /// EU VAT number with a country prefix (DE, FR, NL, BE, AT, PT).
+    EuVat,
     /// A user-defined rule from the config file (`[[custom_rules]]`).
     /// Holds the rule name, which is also the placeholder label (`[TICKET_1]`).
     /// Only `Category::custom` can build one, so its label is always valid
@@ -56,6 +62,9 @@ pub const BUILTIN_LABELS: &[&str] = &[
     "IBAN",
     "CODICE_FISCALE",
     "PARTITA_IVA",
+    "CARD",
+    "PHONE",
+    "EU_VAT",
 ];
 
 /// Why `name` can't be a custom label, if it can't.
@@ -110,6 +119,9 @@ impl Category {
             Category::Iban => "IBAN",
             Category::CodiceFiscale => "CODICE_FISCALE",
             Category::PartitaIva => "PARTITA_IVA",
+            Category::Card => "CARD",
+            Category::Phone => "PHONE",
+            Category::EuVat => "EU_VAT",
         }
     }
 }
@@ -152,8 +164,8 @@ pub trait Detector: Send + Sync {
     /// Short, stable identifier (e.g. `"regex"`, `"entropy"`).
     fn name(&self) -> &'static str;
 
-    /// Scan `input` and return every finding. Spans may overlap;
-    /// resolving overlaps is the `Vault`'s job, not the detector's.
+    /// Scan `input` and return every finding. Overlapping findings are merged
+    /// into one placeholder; the category comes from the longest finding.
     fn detect(&self, input: &str) -> Vec<Finding>;
 }
 
@@ -191,6 +203,9 @@ mod tests {
             Category::Iban,
             Category::CodiceFiscale,
             Category::PartitaIva,
+            Category::Card,
+            Category::Phone,
+            Category::EuVat,
         ];
         let mut labels: Vec<_> = all.iter().map(|c| c.label()).collect();
         assert!(labels.iter().all(|l| *l == l.to_uppercase()));
