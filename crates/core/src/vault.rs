@@ -146,7 +146,7 @@ fn parse_placeholder(token: &str) -> Option<(&str, usize)> {
 
 /// Byte ranges of every placeholder-shaped token (`[LABEL_N]`) in `text`.
 /// Linear: each `[` starts at most one scan up to the next non-label byte.
-fn placeholder_tokens(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn placeholder_tokens(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
