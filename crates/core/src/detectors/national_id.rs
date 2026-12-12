@@ -60,9 +60,50 @@ impl Detector for NationalIdDetector {
     fn name(&self) -> &'static str {
         "national_id"
     }
+
     fn detect(&self, input: &str) -> Vec<Finding> {
+        if !has_long_number(input) {
+            return Vec::new();
+        }
         self.rules.detect(input)
     }
+}
+
+/// Digits in a row every format has at least, single spaces aside.
+const MIN_RUN: usize = 7;
+
+/// Pre-filter: skips dates, times and most log lines without running a regex.
+/// Looks at one byte in `MIN_RUN`: no long enough run fits between two probes.
+fn has_long_number(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    (MIN_RUN - 1..bytes.len()).step_by(MIN_RUN).any(|i| {
+        let in_run =
+            bytes[i].is_ascii_digit() || (bytes[i] == b' ' && bytes[i - 1].is_ascii_digit());
+        // The shortest run around the probe, with a space after every digit.
+        let reach = 2 * MIN_RUN;
+        in_run && has_run(&bytes[i.saturating_sub(reach)..bytes.len().min(i + reach)])
+    })
+}
+
+fn has_run(bytes: &[u8]) -> bool {
+    let (mut run, mut after_space) = (0, false);
+    bytes.iter().any(|b| {
+        match b {
+            b'0'..=b'9' => (run, after_space) = (run + 1, false),
+            b' ' if !after_space => after_space = true,
+            _ => (run, after_space) = (0, false),
+        }
+        run >= MIN_RUN
+    })
+}
+
+/// Part of a decimal number: `2021-01-02T03:04:05.12345678Z`, `129746337890625.0`.
+fn is_decimal(input: &str, span: &Range<usize>) -> bool {
+    let bytes = input.as_bytes();
+    let digit = |i: Option<usize>| i.and_then(|i| bytes.get(i)).is_some_and(u8::is_ascii_digit);
+    let dot = |i: Option<usize>| i.and_then(|i| bytes.get(i)) == Some(&b'.');
+    (dot(span.start.checked_sub(1)) && digit(span.start.checked_sub(2)))
+        || (dot(Some(span.end)) && digit(Some(span.end + 1)))
 }
 
 /// Exactly `N` digits, separators (space, `-`) skipped. On the stack: no copy
@@ -96,7 +137,8 @@ fn valid_es(input: &str, span: Range<usize>) -> Option<Range<usize>> {
         x @ b'X'..=b'Z' => u64::from(x - b'X') * 10_000_000 + number(&digits::<7>(&body[1..])?),
         _ => number(&digits::<8>(body)?),
     };
-    (b"TRWAGMYFPDXBNJZSQVHLCKE"[(n % 23) as usize] == letter).then_some(span)
+    let letter_ok = b"TRWAGMYFPDXBNJZSQVHLCKE"[(n % 23) as usize] == letter;
+    (letter_ok && !is_decimal(input, &span)).then_some(span)
 }
 
 /// France: the last 2 digits are 97 - (first 13 mod 97). The Corsican
@@ -119,7 +161,8 @@ fn valid_fr(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     }
     // 20..=42 and 50..=99: month unknown or birth registered otherwise.
     let month_ok = matches!(number(&d[3..5]), 1..=12 | 20..=42 | 50..=99);
-    (n == 15 && month_ok && 97 - number(&d[..13]) % 97 == number(&d[13..])).then_some(span)
+    let key_ok = 97 - number(&d[..13]) % 97 == number(&d[13..]);
+    (n == 15 && month_ok && key_ok && !is_decimal(input, &span)).then_some(span)
 }
 
 /// Netherlands: weights 9..2, then -1; the sum is a multiple of 11.
@@ -176,6 +219,7 @@ mod tests {
     fn valid_numbers_are_found_whole_and_labels_stay() {
         for (input, number) in [
             ("DNI 12345678Z.", "12345678Z"),
+            ("1,12345678Z,x", "12345678Z"),
             ("12345678-Z", "12345678-Z"),
             ("X1234567L", "X1234567L"),
             ("X-1234567-L", "X-1234567-L"),
@@ -216,9 +260,24 @@ mod tests {
             "a12345678Zx",
             "912345678Z",
             "2550814168025380",
+            "2021-01-02T03:04:05.12345678Z",
+            "129746337890625.0",
         ] {
             assert!(found(input).is_empty(), "{input}");
         }
+    }
+
+    #[test]
+    fn prefilter_finds_a_run_at_any_offset() {
+        for run in ["1234567", "1 2 3 4 5 6 7", "12 345 67"] {
+            for pad in 0..30 {
+                let input = format!("{}{run}{}", "x".repeat(pad), "y".repeat(pad % 4));
+                assert!(has_long_number(&input), "{input}");
+            }
+        }
+        assert!(!has_long_number(
+            "2025-12-12 10:10:10+01 host app[123456]: 12  34567"
+        ));
     }
 
     #[test]

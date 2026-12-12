@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use aho_corasick::AhoCorasick;
+
 use super::rules::{RuleSet, RuleSpec};
 use crate::detector::{Category, Detector, Finding};
 use crate::error::Result;
@@ -53,6 +55,7 @@ const GENERIC: &[&str] = &[
     "administrator",
     "runner",
     "runneradmin",
+    "runner~1",
     "ubuntu",
     "debian",
     "vagrant",
@@ -69,12 +72,17 @@ const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
 
 /// Recognizes user home paths while leaving path separators and directories readable.
 pub struct PathDetector {
+    /// Pre-filter: most lines have no home path.
+    keywords: AhoCorasick,
     rules: RuleSet,
 }
 
 impl PathDetector {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            keywords: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(["users", "/home/"])?,
             rules: RuleSet::new(RULES)?,
         })
     }
@@ -84,7 +92,11 @@ impl Detector for PathDetector {
     fn name(&self) -> &'static str {
         "paths"
     }
+
     fn detect(&self, input: &str) -> Vec<Finding> {
+        if !self.keywords.is_match(input) {
+            return Vec::new();
+        }
         self.rules.detect(input)
     }
 }
