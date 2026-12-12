@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1
+
+- Added `Scrubber::reserve_placeholders`. Under
+  `PlaceholderPolicy::Passthrough`, a new value followed later in the input by
+  a literal, unassigned `[EMAIL_1]` could get that same placeholder, and
+  rehydrating replaced both. Callers holding the whole input can now reserve
+  its tokens first. This happened across lines, JSON strings and CSV cells,
+  and since 0.5.0 also within one plain-text line over 1 MiB. The default
+  `Escape` policy, used by the CLI, was not affected.
+
 ## 0.5.0
 
 - `EU_VAT` now also covers PL, DK, FI, SE, LU, IE (2013+ shape) and ES

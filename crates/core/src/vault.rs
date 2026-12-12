@@ -308,6 +308,13 @@ impl Vault {
             .collect()
     }
 
+    /// Reserve every placeholder-shaped token of `text` whose number is still
+    /// free. Tokens already assigned are left as they are.
+    pub(crate) fn reserve_tokens(&mut self, text: &str) {
+        let tokens = self.unassigned_tokens(text);
+        self.reserved.extend(tokens);
+    }
+
     /// Whether `text` is one of the placeholders handed out so far.
     pub(crate) fn is_assigned(&self, text: &str) -> bool {
         self.assigned_category(text).is_some()

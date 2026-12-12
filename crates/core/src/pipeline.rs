@@ -154,6 +154,19 @@ impl Scrubber {
         self.placeholder_policy
     }
 
+    /// Keep the numbers of the placeholder-shaped tokens in `text` from being
+    /// given to a real value. Tokens already assigned are not affected.
+    ///
+    /// Formats reserve tokens only as they reach them (per line, JSON string,
+    /// CSV cell or window of a long line). Under `Passthrough` that is too
+    /// late for a token that comes after a new value: the value may get the
+    /// same placeholder, and rehydrating would then replace both. A caller
+    /// that holds the whole input should call this first, inside the
+    /// `preview` / `commit` job so that it is rolled back with it.
+    pub fn reserve_placeholders(&mut self, text: &str) {
+        self.vault.reserve_tokens(text);
+    }
+
     /// Replacements made so far, per category, most frequent first
     /// (for summaries such as `veil --summary`).
     pub fn counts(&self) -> Vec<(Category, usize)> {
@@ -613,5 +626,68 @@ mod tests {
             s.vault().rehydrate(&out).unwrap(),
             "answer: [CLIENT_1] Bianchi and Mario Rossi"
         );
+    }
+
+    /// A real value first, then a literal token nobody assigned yet.
+    fn late_token_inputs() -> Vec<(Format, String)> {
+        let long = "word ".repeat(300_000); // over one window of a plain line
+        vec![
+            (Format::Plain, "a@x.io\nold [EMAIL_1]\n".into()),
+            (Format::Plain, format!("a@x.io {long}[EMAIL_1]\n")),
+            (
+                Format::Json,
+                r#"{"new": "a@x.io", "old": "[EMAIL_1]"}"#.into(),
+            ),
+            (
+                Format::Ndjson,
+                "{\"m\": \"a@x.io\"}\n{\"m\": \"[EMAIL_1]\"}\n".into(),
+            ),
+            (Format::Csv, "new,old\na@x.io,[EMAIL_1]\n".into()),
+        ]
+    }
+
+    #[test]
+    fn reserved_placeholders_round_trip_under_passthrough() {
+        for (format, input) in late_token_inputs() {
+            let mut s = Scrubber::with_default_detectors().unwrap();
+            s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+            let job = |s: &mut Scrubber| {
+                s.reserve_placeholders(&input);
+                let mut out = Vec::new();
+                scrub_stream(s, format, Cursor::new(input.as_bytes()), &mut out)?;
+                Ok(String::from_utf8(out).expect("output is UTF-8"))
+            };
+            let (preview, _) = s.preview(NONE, job).unwrap();
+            assert!(s.vault().is_empty(), "{format:?}: preview left entries");
+            let (out, _) = s.commit(NONE, job).unwrap();
+            assert!(preview == out, "{format:?}: preview and commit differ");
+            assert!(out.contains("[EMAIL_2]") && !out.contains("a@x.io"));
+            assert!(
+                s.vault().rehydrate(&out).unwrap() == input,
+                "{format:?}: round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_job_undoes_its_reservations() {
+        let mut s = Scrubber::with_default_detectors().unwrap();
+        s.preview(NONE, |s| {
+            s.reserve_placeholders("[EMAIL_1]");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.scrub("a@x.io").unwrap(), "[EMAIL_1]");
+    }
+
+    #[test]
+    fn reserving_does_not_touch_assigned_placeholders() {
+        let mut s = Scrubber::with_default_detectors().unwrap();
+        s.set_placeholder_policy(PlaceholderPolicy::Passthrough);
+        assert_eq!(s.scrub("a@x.io").unwrap(), "[EMAIL_1]");
+        s.reserve_placeholders("[EMAIL_1] [EMAIL_2]");
+        let out = s.scrub("[EMAIL_1] b@y.io").unwrap();
+        assert_eq!(out, "[EMAIL_1] [EMAIL_3]");
+        assert_eq!(s.vault().rehydrate(&out).unwrap(), "a@x.io b@y.io");
     }
 }
