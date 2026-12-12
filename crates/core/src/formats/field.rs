@@ -7,6 +7,7 @@
 use crate::detector::{Category, Finding};
 use crate::detectors::eu_gdpr::valid_partita_iva;
 use crate::detectors::national_id::valid_labelled;
+use crate::detectors::pii::valid_phone_field;
 use crate::detectors::regex::is_env_reference;
 use crate::pipeline::Scrubber;
 
@@ -58,6 +59,28 @@ const NATIONAL_ID_FIELDS: &[&str] = &[
     "idnr",
 ];
 
+/// Phone fields, as a suffix: `home_phone`, `phoneNumber`. The value must look
+/// like a phone number as a whole, so `microphone: "usb"` is never flagged.
+const PHONE_SUFFIXES: &[&str] = &[
+    "phone",
+    "phonenumber",
+    "phoneno",
+    "mobilenumber",
+    "mobilephone",
+    "telefono",
+    "telefone",
+    "telefon",
+    "telefoon",
+    "telefonnummer",
+    "telefoonnummer",
+    "cellulare",
+    "telemovel",
+];
+/// Whole names only: `hotel` ends with `tel`.
+const PHONE_EXACT: &[&str] = &[
+    "tel", "mobile", "cell", "fax", "handy", "movil", "celular", "msisdn", "gsm",
+];
+
 /// Lowercase ASCII letters and digits only: `DB-Password` -> `dbpassword`.
 fn normalize(name: &str) -> String {
     name.chars()
@@ -96,6 +119,8 @@ pub(crate) fn field_hint(name: &str) -> Option<Category> {
         Some(Category::NationalId)
     } else if any(&|n| PIVA_SUFFIXES.iter().any(|s| n.ends_with(s))) {
         Some(Category::PartitaIva)
+    } else if any(&|n| PHONE_EXACT.contains(&n) || PHONE_SUFFIXES.iter().any(|s| n.ends_with(s))) {
+        Some(Category::Phone)
     } else {
         None
     }
@@ -120,6 +145,9 @@ pub(crate) fn hint_findings(value: &str, hint: Option<Category>) -> Vec<Finding>
         }
         Some(Category::NationalId) => valid_labelled(value, span)
             .map(|s| vec![Finding::new(s, Category::NationalId)])
+            .unwrap_or_default(),
+        Some(Category::Phone) => valid_phone_field(value, span)
+            .map(|s| vec![Finding::new(s, Category::Phone)])
             .unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -190,6 +218,26 @@ mod tests {
         ] {
             assert_eq!(field_hint(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn phone_field_names() {
+        for name in [
+            "phone",
+            "home_phone",
+            "phoneNumber",
+            "phones",
+            "Mobile",
+            "tel",
+            "Telefon",
+        ] {
+            assert_eq!(field_hint(name), Some(Category::Phone), "{name}");
+        }
+        for name in ["hotel", "mobile_count", "telephony", "cells_per_row"] {
+            assert_eq!(field_hint(name), None, "{name}");
+        }
+        assert_eq!(hint_findings("4155552671", Some(Category::Phone)).len(), 1);
+        assert!(hint_findings("usb", Some(Category::Phone)).is_empty());
     }
 
     #[test]
