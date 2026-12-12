@@ -21,8 +21,7 @@ use ::csv::{ByteRecord, ReaderBuilder, Terminator, WriterBuilder};
 use encoding_rs::WINDOWS_1252;
 use zeroize::Zeroizing;
 
-use super::field::{Role, field_hint, findings_for};
-use crate::detector::Category;
+use super::field::{FieldHint, Role, field_hint, findings_for};
 use crate::error::{Result, VeilError};
 use crate::pipeline::Scrubber;
 use crate::vault::Replacement;
@@ -174,7 +173,7 @@ pub fn scrub_csv<R: BufRead, W: Write>(
         });
 
     // Hints are computed once from the header, then looked up by column index.
-    let mut hints: Vec<Option<Category>> = Vec::new();
+    let mut hints: Vec<Option<FieldHint>> = Vec::new();
     // `ByteRecord`: raw bytes, so a non-UTF-8 cell doesn't abort the whole file.
     let mut record = ByteRecord::new();
     let mut is_header = true;

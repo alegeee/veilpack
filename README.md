@@ -18,6 +18,9 @@ iban=[IBAN_1]
   field is sensitive (`"password": 12345678`); CSV columns keep
   their quoting, delimiter and BOM. Field names help: a `password` or
   `vat_number` column is scrubbed even when the value looks harmless.
+- **International.** Identity, tax and phone numbers of many countries, with
+  their check digits, and password labels in a dozen languages. See
+  [Countries](#countries).
 - **RAM only.** The placeholder map is never written to disk, and is zeroed
   from memory when the session ends (also on Ctrl+C).
 
@@ -25,24 +28,67 @@ iban=[IBAN_1]
 
 | Category | Examples |
 |---|---|
-| `EMAIL`, `IP` | `mario.rossi@example.com`, IPv4, IPv6 (loopback ignored) |
+| `EMAIL`, `IP` | `anna@example.com`, IPv4, IPv6 (loopback ignored) |
 | `URL_CREDENTIALS` | the `user:password` part of `postgres://user:password@host` |
 | `API_KEY` | AWS, GitHub, GitLab, Stripe, Anthropic/OpenAI, Google, Slack (tokens and webhooks), npm, PyPI, Hugging Face, SendGrid, DigitalOcean, JWTs |
-| `SECRET` | `.env`-style assignments, `password: hunter2`, `Authorization` and `Cookie` headers, `curl -u`, `mysql -p`, whole private keys, high-entropy tokens, values of `password`/`token`/… fields |
-| `IBAN` | checksum-validated (mod-97), country-specific length |
-| `CODICE_FISCALE` | Italian tax code, check letter and omocodia validated |
-| `PARTITA_IVA` | Italian VAT number, check digit validated, only when labelled or `IT`-prefixed |
+| `SECRET` | `.env`-style assignments, `password: …` in [many languages](#countries), `Authorization` and `Cookie` headers, `curl -u`, `mysql -p`, whole private keys, high-entropy tokens, values of `password`/`token`/… fields |
+| `IBAN` | `DE89 3704 0044 0532 0130 00`: checksum-validated (mod-97), country-specific length |
 | `CARD` | `4111 1111 1111 1111`: Luhn-validated, known network prefix and length |
-| `PHONE` | `+39 347 123 4567`, `347-123-4567`; other shapes only after a label (`tel: 06 1234567`) |
-| `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE, ES VAT numbers, check digits validated |
-| `NATIONAL_ID` | Spain (DNI, NIE), France (NIR); Netherlands (BSN) and Germany (Steuer-ID) only after a label or in a field of that name. Check digits validated |
-| `USERNAME` | the account in `/Users/mrossi`, `/home/mrossi`, `C:\Users\mrossi`; not generic ones (`runner`, `ubuntu`, `Public`, …) |
+| `PHONE` | `+44 20 7946 0958`, `(415) 555-2671`; other shapes after a label (`tel: 030 901820`) or in a phone field |
+| `NATIONAL_ID` | identity numbers of people: `SSN: 536-90-4399` |
+| `EU_VAT` | VAT numbers of EU countries: `DE136695976` |
+| `TAX_ID` | business numbers outside the EU: `GB 980 7806 84` |
+| `CODICE_FISCALE`, `PARTITA_IVA` | the Italian tax code and VAT number |
+| `USERNAME` | the account in `/Users/anna`, `/home/anna`, `C:\Users\anna`; not generic ones (`runner`, `ubuntu`, `Public`, …) |
 
-Checksums keep false positives down: a random 11-digit number is not a
-`PARTITA_IVA`, and an IBAN with a wrong check digit is left alone.
+Checksums keep false positives down: a random number after `VAT:` is not
+hidden, and an IBAN with a wrong check digit is left alone.
 
 When two findings overlap, they become one placeholder covering both, so no
 part of either is left in clear.
+
+### Countries
+
+Numbers marked * are found only after a label (`PESEL: …`) or in a field of
+that name, because too many ordinary numbers would pass their check. The others
+are found anywhere. Every number must pass its country's check, where one exists.
+
+| Country | People | Businesses |
+|---|---|---|
+| Australia | TFN* | ABN* |
+| Austria | SVNR* | VAT |
+| Belgium | national number (`85.07.30-033.28`; plain digits*) | VAT |
+| Brazil | CPF (`529.982.247-25`; plain digits*) | CNPJ, letters included (plain*) |
+| Canada | SIN* | |
+| Denmark | CPR* | VAT |
+| Finland | HETU | VAT |
+| France | NIR | VAT |
+| Germany | Steuer-ID* | VAT |
+| India | Aadhaar* | |
+| Ireland | PPS* | VAT |
+| Italy | codice fiscale | partita IVA (with `IT` or a label) |
+| Netherlands | BSN* | VAT |
+| Norway | fødselsnummer* | |
+| Poland | PESEL* | VAT |
+| Portugal | NIF* | VAT |
+| Spain | DNI, NIE | VAT |
+| Sweden | personnummer* | VAT |
+| Switzerland | AHV/AVS | UID (`CHE-116.281.710`) |
+| United Kingdom | National Insurance number, NHS number* | VAT (with `GB` or `XI`) |
+| United States | SSN (`536-90-4399`; plain digits*) | |
+| Other EU countries | | VAT |
+
+- **VAT** numbers need their country prefix (`DE136695976`), except Italian
+  ones after a label.
+- **Phones:** numbers with `+` or `00` are found for every country. Without it,
+  a label in English, French, German, Spanish, Portuguese, Dutch, Polish,
+  Finnish or Italian, or a phone field, is needed. Three shapes stand on their
+  own: North American (`415-555-2671`), French (`06 12 34 56 78`) and Italian
+  mobiles (`347 123 4567`).
+- **Passwords** are recognised after the word for "password" in English, Danish,
+  Dutch, Finnish, French, German, Italian, Norwegian, Polish, Portuguese,
+  Spanish and Swedish.
+- **IBANs** of every country in the IBAN registry.
 
 ## Install
 
@@ -63,7 +109,7 @@ The Linux builds are statically linked against musl: no glibc version
 requirement, so they also run on older distros and in Alpine containers.
 
 ```console
-$ V=v0.6.0 T=x86_64-unknown-linux-musl
+$ V=v0.7.0 T=x86_64-unknown-linux-musl
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
 $ sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -79,7 +125,7 @@ binaries are not notarized: if the archive was downloaded with a browser, run
 Requires Rust 1.88+.
 
 ```console
-$ cargo install --git https://github.com/alegeee/veilpack --tag v0.6.0 veil-cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.7.0 veil-cli
 ```
 
 or from a clone: `cargo install --path crates/cli`.
@@ -96,12 +142,24 @@ $ veil scrub ./logs -o ./logs-clean          # folder: respects .gitignore, skip
 ```
 
 ```console
-$ echo '{"user":{"email":"anna@example.org","password":"Tr0ub4dor&3"},"vat":"01234567897","port":5432}' | veil scrub -f json
-{"user":{"email":"[EMAIL_1]","password":"[SECRET_1]"},"vat":"[PARTITA_IVA_1]","port":5432}
+$ echo '{"user":{"email":"anna@example.org","password":"Tr0ub4dor&3"},"phone":"(415) 555-2671","port":5432}' | veil scrub -f json
+{"user":{"email":"[EMAIL_1]","password":"[SECRET_1]"},"phone":"[PHONE_1]","port":5432}
 ```
 
 Formats: `plain`, `json`, `ndjson`, `csv` (`.tsv` too), guessed from the file
 extension or set with `-f`.
+
+### Choosing categories
+
+```console
+$ veil scrub app.log --skip IP
+$ veil scrub --check --only secrets ./src
+```
+
+`--only` and `--skip` take placeholder labels, custom rules included, and the
+group `secrets` (`API_KEY`, `SECRET`, `URL_CREDENTIALS`). Everything else stays
+in clear, so `veil` says on stderr what it is not looking for. On source code,
+`--only secrets` keeps test e-mails and IPs out of the report.
 
 ### Check only (CI, pre-commit)
 
@@ -181,6 +239,9 @@ domains  = ["example.com"]    # example.com, api.example.com, bob@example.com
 [[custom_rules]]
 name    = "TICKET"            # placeholder label: [TICKET_1]
 pattern = 'JIRA-\d+'          # Rust regex syntax (linear time)
+
+[categories]
+only = ["secrets", "TICKET"]  # or: skip = ["IP"]; `--only`/`--skip` replace it
 ```
 
 ```console
@@ -225,8 +286,8 @@ into memory in full.
 
 | Input (108 MB synthetic log, 1.3M lines) | Time | Peak RSS |
 |---|---|---|
-| few distinct values | 2.3 s | 14 MB |
-| ~265k distinct values (random IPs + emails) | 2.4 s | 62 MB |
+| few distinct values | 2.7 s | 19 MB |
+| ~265k distinct values (random IPs + emails) | 2.8 s | 66 MB |
 
 Apple Silicon laptop, release build. Reproduce with
 `python3 scripts/gen_bench_log.py bench.log [--few-distinct]` and
@@ -242,6 +303,11 @@ Apple Silicon laptop, release build. Reproduce with
   Other numbers stay as they are.
 - A short password (under 8 characters) that is also a common word of code or
   logs (`password: string`, `password: expired`) is left in clear.
+- Identity numbers of other countries than those [listed](#countries) are not
+  detected. Danish CPR and US social security numbers have no check digit: any
+  valid-looking one is hidden.
+- A folder scan skips hidden files and folders, `.env` included. Name them to
+  scrub or check them.
 - Only UTF-8 input, except CSV cells, which fall back to Windows-1252.
 - Plain text scans lines longer than 1 MiB in windows, so memory stays
   bounded (a 160 MB one-line file full of sensitive values

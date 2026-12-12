@@ -15,12 +15,26 @@ use super::rules::{RuleSet, RuleSpec, char_after, char_before};
 use crate::detector::{Category, Detector, Finding};
 use crate::error::Result;
 
+/// Words for "password". A bare `pass` needs a known prefix: `render_pass`,
+/// `sizing_pass` are everyday names in code. Other languages, with and without
+/// accents: Spanish, German, French, Portuguese, Dutch, Polish, Swedish,
+/// Norwegian, Danish, Finnish, Italian. `clave` and `parola` alone are left
+/// out: they mean too many things.
+macro_rules! password_word {
+    () => {
+        r"(?:password|passwd|passphrase|pwd|(?:db|user|admin|root|smtp|mail|ftp|ssh|mysql|pg|postgres|redis|mongo)_?pass|contrase[ñn]a|passwort|kennwort|mot[ _-]?de[ _-]?passe|mdp|senha|palavra[ _-]?passe|wachtwoord|has[łl]o|l[öo]senord|passord|adgangskode|salasana|parola[ _-]d['’]?ordine)"
+    };
+}
+
 /// A key that ENDS in a password word (`db_password`, not `password_length`),
-/// with its closing quote and the `:` or `=` after it. A bare `pass` needs a
-/// known prefix: `render_pass`, `sizing_pass` are everyday names in code.
+/// with its closing quote and the `:` or `=` after it.
 macro_rules! password_key {
     () => {
-        r#"(?i)\b[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|(?:db|user|admin|root|smtp|mail|ftp|ssh|mysql|pg|postgres|redis|mongo)_?pass)["']?[ \t]*[:=][ \t]*"#
+        concat!(
+            r"(?i)\b[a-z0-9_\-]*",
+            password_word!(),
+            r#"["']?[ \t]*[:=][ \t]*"#
+        )
     };
 }
 
@@ -56,7 +70,11 @@ const RULES: &[RuleSpec] = &[
     ),
     // JSON logged inside a string: `{\"password\":\"hunter2\"}`.
     secret(
-        r#"(?i)[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|(?:db|user|admin|root|smtp|mail|ftp|ssh|mysql|pg|postgres|redis|mongo)_?pass)\\"[ \t]*:[ \t]*\\"([^"\\\r\n]{4,})"#,
+        concat!(
+            r"(?i)[a-z0-9_\-]*",
+            password_word!(),
+            r#"\\"[ \t]*:[ \t]*\\"([^"\\\r\n]{4,})"#
+        ),
         real_password,
     ),
     // ----- HTTP headers -----
@@ -109,8 +127,21 @@ const RULES: &[RuleSpec] = &[
 /// Every rule needs one of these words. Looking for them first keeps lines
 /// without any (almost all of them) away from a large `RegexSet`.
 const KEYWORDS: &[&str] = &[
-    "pass", // password, passwd, passphrase, db_pass, sshpass, --pass
+    "pass", // password, passphrase, db_pass, --pass, Passwort, mot de passe
     "pwd",
+    // Case is ignored for ASCII only: an accented capital has its own entry.
+    "contrase",
+    "kennwort",
+    "mdp",
+    "senha",
+    "wachtwoord",
+    "haslo",
+    "hasło",
+    "HASŁO",
+    "senord", // lösenord
+    "adgangskode",
+    "salasana",
+    "ordine", // parola d'ordine
     "authorization",
     "bearer",
     "cookie",
@@ -168,6 +199,9 @@ const NOT_PASSWORDS: &[&str] = &[
     // states
     "reset", "failed", "wrong", "invalid", "expired", "changed", "missing", "hidden",
     "optional", //
+    // the same states in other languages
+    "falsch", "fehlt", "leer", "faux", "vide", "oublié", "perdu", "errada", "vazia", "vacía",
+    "vacia", "fout", "leeg", "brak", "feil", "forkert", "errata", "scaduta", "vuota", //
     // the start of a sentence
     "must", "this", "that", "should", "cannot", "does", "your", "with", "from", "have", "been",
 ];
@@ -272,6 +306,58 @@ mod tests {
         ] {
             let input = input.replace("%VALUE%", value);
             assert_eq!(found(&input), [value], "{input}");
+        }
+    }
+
+    #[test]
+    fn password_labels_in_other_languages() {
+        for label in [
+            "contraseña",
+            "Contrasena",
+            "CONTRASEÑA",
+            "Passwort",
+            "kennwort",
+            "mot de passe",
+            "mot_de_passe",
+            "mdp",
+            "MDP",
+            "senha",
+            "palavra-passe",
+            "wachtwoord",
+            "hasło",
+            "HASŁO",
+            "haslo",
+            "lösenord",
+            "LÖSENORD",
+            "passord",
+            "adgangskode",
+            "salasana",
+            "parola d'ordine",
+            "db_passwort",
+        ] {
+            for value in ["abc9", "geheim77", "qwertyuiopas"] {
+                for input in [
+                    format!("{label}: {value}"),
+                    format!("{label}={value} x"),
+                    format!("\"{label}\": \"{value}\""),
+                    format!("{{\\\"{label}\\\":\\\"{value}\\\"}}"),
+                ] {
+                    assert_eq!(found(&input), [value], "{input}");
+                }
+            }
+        }
+        assert_eq!(found("Mot de passe : abc9"), ["abc9"]); // French spacing
+        for input in [
+            "Passwort: falsch",
+            "mot de passe: oublié",
+            "Passwort vergessen",
+            "contraseña:",
+            "senha = ask()",
+            "clave: valor",
+            "parola: ciao",
+            "coordine: abcd",
+        ] {
+            assert!(found(input).is_empty(), "{input}: {:?}", found(input));
         }
     }
 

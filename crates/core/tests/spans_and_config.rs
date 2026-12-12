@@ -501,6 +501,7 @@ fn set_config_keeps_vault_counters_and_is_atomic_on_error() {
             name: "CLIENT".into(),
             pattern: "[".into(),
         }],
+        ..Config::default()
     };
     assert!(s.set_config(&invalid).is_err());
     assert_eq!(s.counts(), before);

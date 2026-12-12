@@ -34,7 +34,11 @@ pub enum Category {
     Phone,
     /// EU VAT number with a country prefix (see `EuGdprDetector`).
     EuVat,
-    /// National identity number (ES, FR, NL, DE), check digit validated.
+    /// Tax number of a business outside the EU (GB VAT, CH UID, BR CNPJ,
+    /// AU ABN), check digit validated.
+    TaxId,
+    /// National identity, social-security or tax number of a person,
+    /// check digit validated.
     NationalId,
     /// Account name found inside a local home-directory path.
     Username,
@@ -69,6 +73,7 @@ pub const BUILTIN_LABELS: &[&str] = &[
     "CARD",
     "PHONE",
     "EU_VAT",
+    "TAX_ID",
     "NATIONAL_ID",
     "USERNAME",
 ];
@@ -128,6 +133,7 @@ impl Category {
             Category::Card => "CARD",
             Category::Phone => "PHONE",
             Category::EuVat => "EU_VAT",
+            Category::TaxId => "TAX_ID",
             Category::NationalId => "NATIONAL_ID",
             Category::Username => "USERNAME",
         }
@@ -214,6 +220,7 @@ mod tests {
             Category::Card,
             Category::Phone,
             Category::EuVat,
+            Category::TaxId,
             Category::NationalId,
             Category::Username,
         ];

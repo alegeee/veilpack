@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0
+
+Breaking:
+
+- `TAX_ID` is now a built-in label: a `custom_rules` entry with this name is
+  rejected.
+- Rust API: `Config` has a new public field, `categories`. Code that builds a
+  `Config` field by field needs `..Config::default()`.
+
+Added:
+
+- Choose what to hide: `--only` and `--skip`, or `only` and
+  `skip` under `[categories]` in the config. The group `secrets` stands for
+  `API_KEY`, `SECRET` and `URL_CREDENTIALS`.
+- `NATIONAL_ID`: United States, Canada, United Kingdom, Ireland, Portugal,
+  Belgium, Austria, Switzerland, Poland, Sweden, Denmark, Finland, Norway,
+  Brazil, India and Australia.
+- `TAX_ID`: business numbers of the United Kingdom, Switzerland, Brazil and
+  Australia.
+- `EU_VAT` covers every EU country (Italy stays `PARTITA_IVA`).
+- `IBAN` covers every country in the IBAN registry, not only Europe.
+- `PHONE`: numbers of any country with `+` or `00`, North American and French
+  numbers without it, and phone labels in nine languages.
+- `SECRET`: password labels in twelve languages (`Passwort:`, `mot de passe:`,
+  `contraseña:`, …).
+
+Everything 0.6.0 hid is still hidden. `--check` can report more than before.
+Scrubbing takes about 20-35% longer, and each run starts about 15 ms later.
+
 ## 0.6.0
 
 Breaking:

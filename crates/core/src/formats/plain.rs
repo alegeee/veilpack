@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use zeroize::Zeroizing;
 
-use crate::detector::Finding;
+use crate::detector::{Category, Finding};
 use crate::detectors::pem::{KeyBlock, PemDetector};
 use crate::error::{Result, VeilError};
 use crate::pipeline::Scrubber;
@@ -62,9 +62,9 @@ fn scrub_lines_with<R: BufRead, W: Write>(
     let mut buf = Zeroizing::new(Vec::with_capacity(limits.window + 2 * limits.overlap + 8));
     let mut written = 0; // output bytes so far: where the next unit's spans start
     // A private key spans many lines, and detectors see one at a time.
-    let mut key_block = scrubber
-        .has_detector(PemDetector::NAME)
-        .then(KeyBlock::default);
+    let mut key_block = (scrubber.has_detector(PemDetector::NAME)
+        && scrubber.wants(Category::Secret))
+    .then(KeyBlock::default);
     loop {
         buf.clear();
         let stop = fill(&mut reader, &mut buf, limits.window + 1)?;

@@ -2,12 +2,16 @@
 //!
 //! Cards are confirmed by Luhn plus a known network prefix and length. Phones
 //! have no checksum, so only shapes that are rarely anything else are taken:
-//! an international prefix, an Italian mobile written with separators, or a
-//! number right after a label such as `tel:`. Like `eu_gdpr`, regexes only
+//! an international prefix, a few national shapes that stand out (North
+//! America, France, Italian mobiles), or any plausible number right after a
+//! label such as `tel:`, in several languages. Like `eu_gdpr`, regexes only
 //! fish for candidates; the decisions are made in plain Rust, without
 //! allocating per candidate.
 
+use std::net::Ipv4Addr;
 use std::ops::Range;
+
+use aho_corasick::AhoCorasick;
 
 use super::rules::{RuleSet, RuleSpec, char_after, char_before};
 use crate::detector::{Category, Detector, Finding};
@@ -54,17 +58,89 @@ const RULES: &[RuleSpec] = &[
         capture_group: Some(1),
         validate: Some(valid_labelled),
     },
+    // North America: `(415) 555-2671`, `415-555-2671`. Area code and exchange
+    // never start with 0 or 1.
+    RuleSpec {
+        category: Category::Phone,
+        pattern: r"(?:\([2-9][0-9]{2}\) ?|\b[2-9][0-9]{2}-)[2-9][0-9]{2}-[0-9]{4}\b",
+        capture_group: None,
+        validate: Some(valid_national),
+    },
+    // France: five pairs, `06 12 34 56 78`.
+    RuleSpec {
+        category: Category::Phone,
+        pattern: r"\b0[1-9](?:[ .-][0-9]{2}){4}\b",
+        capture_group: None,
+        validate: Some(valid_national),
+    },
+];
+
+/// The number after a label: digit groups with one separator between them,
+/// and an area code or trunk zero in brackets.
+macro_rules! number {
+    () => {
+        r"((?:\([0-9]{1,5}\) ?)?[0-9]+(?:(?:[ ./-]| ?\([0-9]{1,5}\) ?)[0-9]+)*)"
+    };
+}
+
+/// `phone number`, `telefon nr`, `número`.
+macro_rules! number_word {
+    () => {
+        r"(?:[ _-]?(?:number|num|numero|número|numéro|nummer|no|nr))?"
+    };
+}
+
+/// Labels in several languages. Only lines with one of `LABEL_KEYWORDS` get
+/// here: case-insensitive Unicode patterns are slow.
+const LABELLED_RULES: &[RuleSpec] = &[
+    RuleSpec {
+        category: Category::Phone,
+        pattern: concat!(
+            r"(?i)\b(?:tel|(?:cell|mobile|home|work)?_?phone|t[eé]l[eé]phone|tel[eé]fono|telefone|telefon|telefoon",
+            r"|telem[oó]vel|celular|cellulare|m[oó]vil|mobiel|kom[oó]rka|puhelin)",
+            number_word!(),
+            r#"\b[ \t.:#="'\\]{0,6}"#,
+            number!()
+        ),
+        capture_group: Some(1),
+        validate: Some(valid_any_country),
+    },
+    // Everyday words too (`mobile 300 users`): these need a `:`, `=` or `.`.
+    RuleSpec {
+        category: Category::Phone,
+        pattern: concat!(
+            r"(?i)\b(?:cell|mobile|mobil|portable|handy|fax|gsm)",
+            number_word!(),
+            r#"["'\\]{0,2}[ \t]?[:=.][ \t"'\\]{0,4}"#,
+            number!()
+        ),
+        capture_group: Some(1),
+        validate: Some(valid_any_country),
+    },
+];
+
+/// Each label contains one of these. Matching ignores case for ASCII only, so
+/// an accented capital needs an entry of its own.
+const LABEL_KEYWORDS: &[&str] = &[
+    "tel", "tél", "TÉL", "phone", "cel", "mobi", "movil", "móvil", "MÓVIL", "portable", "handy",
+    "fax", "gsm", "komorka", "komórka", "KOMÓRKA", "puhelin",
 ];
 
 /// Detects payment card and phone numbers.
 pub struct PiiDetector {
     rules: RuleSet,
+    label_keywords: AhoCorasick,
+    labelled: RuleSet,
 }
 
 impl PiiDetector {
     pub fn new() -> Result<Self> {
         Ok(Self {
             rules: RuleSet::new(RULES)?,
+            label_keywords: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(LABEL_KEYWORDS)?,
+            labelled: RuleSet::new(LABELLED_RULES)?,
         })
     }
 }
@@ -75,11 +151,15 @@ impl Detector for PiiDetector {
     }
 
     fn detect(&self, input: &str) -> Vec<Finding> {
-        self.rules.detect(input)
+        let mut findings = self.rules.detect(input);
+        if self.label_keywords.is_match(input) {
+            findings.extend(self.labelled.detect(input));
+        }
+        findings
     }
 }
 
-fn is_word(c: char) -> bool {
+pub(super) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -144,7 +224,7 @@ fn known_network(pan: &[u8]) -> bool {
     visa || mastercard || amex || discover || jcb || diners
 }
 
-fn luhn(pan: &[u8]) -> bool {
+pub(super) fn luhn(pan: &[u8]) -> bool {
     let sum: u32 = pan
         .iter()
         .rev()
@@ -262,6 +342,89 @@ fn valid_labelled(input: &str, span: Range<usize>) -> Option<Range<usize>> {
         return None;
     }
     Some(span)
+}
+
+/// North American or French shape, not cut out of a longer number or token.
+fn valid_national(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let text = input.get(span.clone())?;
+    // `(415) 555-2671` mixes separators; five pairs must not.
+    if text.starts_with('0') && !one_separator_kind(text) {
+        return None;
+    }
+    let joined_before = char_before(input, span.start)
+        .is_some_and(|c| is_word(c) || matches!(c, '-' | '.' | '+' | '/'))
+        || input[..span.start].ends_with(' ')
+            && input[..span.start - 1].ends_with(|c: char| c.is_ascii_digit());
+    // `01-23-45-67-89-ab` is a MAC address, `01 02 03 04 05 06` a hex dump.
+    let tail = input.get(span.end..)?.as_bytes();
+    let joined_after = match tail {
+        [b'-' | b'.' | b':' | b'/', next, ..] => next.is_ascii_alphanumeric(),
+        [b' ', a, b, ..] if text.starts_with('0') => a.is_ascii_digit() && b.is_ascii_digit(),
+        _ => false,
+    };
+    (!joined_before && !joined_after).then_some(span)
+}
+
+/// A number after a label or in a phone field, whatever the country: there is
+/// no checksum, so dates, times, IPs and decimals are told apart by shape.
+fn valid_any_country(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    // Without a `:` or `=` in between, a short number is rather a quantity.
+    let label_end = input
+        .get(..span.start)?
+        .trim_end_matches([' ', '\t', '"', '\'', '\\']);
+    let min = if label_end.ends_with([':', '=', '.', '#']) {
+        7
+    } else {
+        9
+    };
+    let mut span = span;
+    if followed_by_time(input, span.end) {
+        span = drop_last_group(input, span)?;
+    }
+    span = trim_groups(input, span, 15)?;
+    // `06 1234567 2027`: a year after the number.
+    let text = input.get(span.clone())?;
+    let year = text.ends_with(|c: char| c.is_ascii_digit())
+        && text
+            .rsplit_once(' ')
+            .is_some_and(|(_, y)| y.len() == 4 && (y.starts_with("19") || y.starts_with("20")));
+    if year && digit_count(text) >= 13 {
+        span = drop_last_group(input, span)?;
+    }
+    // `555-2671x12` is an extension; `1234567x` is something else.
+    let mut tail = input.get(span.end..)?.chars();
+    let next = tail.next();
+    let extension = next == Some('x') && tail.next().is_some_and(|c| c.is_ascii_digit());
+    if next.is_some_and(is_word) && !extension {
+        return None;
+    }
+    plausible_phone(input.get(span.clone())?, min).then_some(span)
+}
+
+fn plausible_phone(text: &str, min: usize) -> bool {
+    let groups = || group_lengths(text);
+    let dotted = text.contains(['.', '/', '-']);
+    let date = dotted && (groups().eq([4, 2, 2]) || groups().eq([2, 2, 4]));
+    let decimal = text.contains('.') && groups().count() == 2 && groups().next() == Some(1);
+    let all_equal = {
+        let mut digits = text.bytes().filter(u8::is_ascii_digit);
+        let first = digits.next();
+        digits.all(|d| Some(d) == first)
+    };
+    (min..=15).contains(&digit_count(text))
+        && !date
+        && !decimal
+        && !all_equal
+        && text.parse::<Ipv4Addr>().is_err()
+}
+
+/// The whole value of a phone field (`"phone": "4155552671"`).
+pub(crate) fn valid_phone_field(value: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let text = value.get(span.clone())?;
+    let shape = text.bytes().enumerate().all(|(i, b)| {
+        b.is_ascii_digit() || SEPARATORS.contains(&char::from(b)) || (b == b'+' && i == 0)
+    });
+    (shape && plausible_phone(text, 7)).then_some(span)
 }
 
 #[cfg(test)]
@@ -424,6 +587,117 @@ mod tests {
             "cell 06:30",
         ] {
             assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn labelled_numbers_of_any_country_are_found_whole() {
+        for (label, phone) in [
+            ("phone: ", "415-555-2671"),
+            ("Phone number: ", "(415) 555-2671"),
+            ("phone ", "4155552671"),
+            ("Tel.: ", "030 901820"),
+            ("tel: ", "555-2671"),
+            ("mobile: ", "0151 23456789"),
+            ("Handy: ", "0151/23456789"),
+            ("Telefon: ", "030 (0) 901820"),
+            ("Teléfono: ", "912 345 678"),
+            ("TELÉFONO: ", "912 345 678"),
+            ("telefono=", "912345678"),
+            ("móvil: ", "612 34 56 78"),
+            ("MÓVIL: ", "612 34 56 78"),
+            ("celular: ", "(11) 91234-5678"),
+            ("telefone: ", "11 91234-5678"),
+            ("telemóvel: ", "912 345 678"),
+            ("telefoon: ", "06 12345678"),
+            ("Téléphone : ", "01 42 68 53 00"),
+            ("portable : ", "06.12.34.56.78"),
+            ("komórka: ", "601 234 567"),
+            ("gsm: ", "0470 12 34 56"),
+            ("fax: ", "020 7946 0958"),
+            (r#"{"phone":""#, "4155552671"),
+            (r#"{\"mobile\": \""#, "0151 23456789"),
+        ] {
+            one(&format!("{label}{phone}"), Category::Phone, phone);
+            one(&format!("{label}{phone}, ok"), Category::Phone, phone);
+        }
+        one("phone: 415-555-2671x12", Category::Phone, "415-555-2671");
+        one("phone: 415-555-2671 12:30", Category::Phone, "415-555-2671");
+    }
+
+    #[test]
+    fn labelled_look_alikes_of_any_country_are_rejected() {
+        for text in [
+            "phone 5 units",
+            "phone: 12345",
+            "tel 2345678", // 7 digits and no `:`
+            "mobile 4155552671 users",
+            "mobile: 2026-12-11",
+            "phone: 11.12.2026",
+            "cell: 3.14159265",
+            "phone: 192.168.1.10",
+            "phone: 5555555555",
+            "portable 1234567890",
+            "cellulose: 4155552671",
+            "hotel: 4155552671",
+            "phone:\n4155552671",
+            "telemetry: 4155552671",
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+    }
+
+    #[test]
+    fn north_american_and_french_shapes_need_no_label() {
+        for phone in [
+            "(415) 555-2671",
+            "(415)555-2671",
+            "415-555-2671",
+            "06 12 34 56 78",
+            "01.42.68.53.00",
+        ] {
+            one(&format!("call {phone}."), Category::Phone, phone);
+            one(&format!("{phone} today"), Category::Phone, phone);
+        }
+        for text in [
+            "115-555-2671",
+            "415-155-2671",
+            "f(415) 555-2671",
+            "415-555-26711",
+            "1-415-555-2671-9",
+            "550e8400-415-555-2671",
+            "01-23-45-67-89-ab",
+            "01-23-45-67-89-AB",
+            "01 02-03 04 05",
+            "01 02 03 04 05 06",
+            "12 01 02 03 04 05",
+            "00 12 34 56 78",
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+    }
+
+    #[test]
+    fn phone_fields() {
+        let field = |v: &str| valid_phone_field(v, 0..v.len()).is_some();
+        for yes in [
+            "4155552671",
+            "+1 (415) 555-2671",
+            "912 345 678",
+            "030/901820",
+        ] {
+            assert!(field(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "none",
+            "12345",
+            "2026-12-11",
+            "415 555 2671 ext",
+            "1234567890123456",
+            "4155+552671",
+        ] {
+            assert!(!field(no), "{no}");
         }
     }
 
