@@ -16,9 +16,6 @@ use crate::pipeline::Scrubber;
 /// `clientSecret`, `X-Api-Key` all qualify.
 /// Deliberately no bare `key`/`token`: that would flag `primary_key`, `max_tokens`...
 const SECRET_SUFFIXES: &[&str] = &[
-    "password",
-    "passwd",
-    "passphrase",
     "secret",
     "apikey",
     "secretkey",
@@ -31,9 +28,33 @@ const SECRET_SUFFIXES: &[&str] = &[
     "sessiontoken",
     "idtoken",
 ];
+/// Field names for a password, as a suffix. `normalize` drops letters that are
+/// not ASCII, so `contraseña` also appears as `contrasea`.
+const PASSWORD_SUFFIXES: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "contrasena",
+    "contrasea",
+    "passwort",
+    "kennwort",
+    "motdepasse",
+    "senha",
+    "palavrapasse",
+    "wachtwoord",
+    "haslo",
+    "losenord",
+    "lsenord",
+    "passord",
+    "adgangskode",
+    "salasana",
+    "paroladordine",
+];
 /// Names that only count as secret when they are the WHOLE field name.
 const SECRET_EXACT: &[&str] = &[
     "pwd",
+    "mdp",
+    "haso", // `hasło`
     "pass",
     "token",
     "auth",
@@ -94,9 +115,11 @@ fn normalize(name: &str) -> String {
 /// `"secrets": 3` are counters, and nobody wants them hidden.
 pub(crate) fn secret_number_min_digits(name: &str) -> Option<usize> {
     let name = normalize(name);
-    if ["password", "passwd", "passphrase", "pwd"]
+    if PASSWORD_SUFFIXES
         .iter()
+        .chain(&["pwd"])
         .any(|suffix| name.ends_with(suffix))
+        || name == "mdp"
     {
         Some(4)
     } else if ["cvv", "cvv2", "cvc", "otp", "pincode"].contains(&name.as_str()) {
@@ -113,7 +136,14 @@ pub(crate) fn field_hint(name: &str) -> Option<Category> {
     let singular = normalized.strip_suffix('s').unwrap_or(&normalized);
     let any = |check: &dyn Fn(&str) -> bool| check(&normalized) || check(singular);
 
-    if any(&|n| SECRET_EXACT.contains(&n) || SECRET_SUFFIXES.iter().any(|s| n.ends_with(s))) {
+    let secret = |n: &str| {
+        SECRET_EXACT.contains(&n)
+            || SECRET_SUFFIXES
+                .iter()
+                .chain(PASSWORD_SUFFIXES)
+                .any(|s| n.ends_with(s))
+    };
+    if any(&secret) {
         Some(Category::Secret)
     } else if NATIONAL_ID_FIELDS.contains(&normalized.as_str()) {
         Some(Category::NationalId)
@@ -196,6 +226,14 @@ mod tests {
             "pwd",
             "token",
             "Authorization",
+            "contraseña",
+            "Contrasena",
+            "Passwort",
+            "mot_de_passe",
+            "mdp",
+            "senha",
+            "hasło",
+            "lösenord",
         ] {
             assert_eq!(field_hint(name), Some(Category::Secret), "{name}");
         }
