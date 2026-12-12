@@ -17,7 +17,9 @@ use zeroize::Zeroizing;
 
 use crate::config::{Allowlist, Config, CustomDetector};
 use crate::detector::{Category, Detector, Finding};
-use crate::detectors::{EntropyDetector, EuGdprDetector, PiiDetector, RegexDetector};
+use crate::detectors::{
+    EntropyDetector, EuGdprDetector, NationalIdDetector, PathDetector, PiiDetector, RegexDetector,
+};
 use crate::error::{Result, VeilError};
 use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
 
@@ -36,6 +38,8 @@ fn default_detectors() -> Result<Vec<Box<dyn Detector>>> {
     Ok(vec![
         Box::new(RegexDetector::new()?),
         Box::new(EuGdprDetector::new()?),
+        Box::new(NationalIdDetector::new()?),
+        Box::new(PathDetector::new()?),
         Box::new(PiiDetector::new()?),
         Box::new(EntropyDetector::new()),
     ])

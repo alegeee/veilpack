@@ -72,12 +72,13 @@ fn priority(category: Category) -> u8 {
         | Category::CodiceFiscale
         | Category::PartitaIva
         | Category::Card
-        | Category::EuVat => 5,
+        | Category::EuVat
+        | Category::NationalId => 5,
         Category::UrlCredentials => 4,
         Category::ApiKey => 3,
         Category::Email => 2,
         Category::IpAddress => 1,
-        Category::Phone => 1,
+        Category::Phone | Category::Username => 1,
         Category::Secret => 0,
     }
 }
