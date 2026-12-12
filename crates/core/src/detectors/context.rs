@@ -8,16 +8,19 @@
 
 use std::ops::Range;
 
+use aho_corasick::AhoCorasick;
+
 use super::regex::is_env_reference;
 use super::rules::{RuleSet, RuleSpec, char_after, char_before};
 use crate::detector::{Category, Detector, Finding};
 use crate::error::Result;
 
 /// A key that ENDS in a password word (`db_password`, not `password_length`),
-/// with its closing quote and the `:` or `=` after it.
+/// with its closing quote and the `:` or `=` after it. A bare `pass` needs a
+/// known prefix: `render_pass`, `sizing_pass` are everyday names in code.
 macro_rules! password_key {
     () => {
-        r#"(?i)\b[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|_pass)["']?[ \t]*[:=][ \t]*"#
+        r#"(?i)\b[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|(?:db|user|admin|root|smtp|mail|ftp|ssh|mysql|pg|postgres|redis|mongo)_?pass)["']?[ \t]*[:=][ \t]*"#
     };
 }
 
@@ -40,11 +43,11 @@ const fn secret(pattern: &'static str, validate: super::rules::Validator) -> Rul
 const RULES: &[RuleSpec] = &[
     // ----- passwords -----
     secret(
-        concat!(password_key!(), r#""((?:[^"\\\r\n]|\\[^\r\n]){4,256})""#),
+        concat!(password_key!(), r#""((?:[^"\\\r\n]|\\[^\r\n]){4,})""#),
         real_password,
     ),
     secret(
-        concat!(password_key!(), r"'((?:[^'\\\r\n]|\\[^\r\n]){4,256})'"),
+        concat!(password_key!(), r"'((?:[^'\\\r\n]|\\[^\r\n]){4,})'"),
         real_password,
     ),
     secret(
@@ -53,7 +56,7 @@ const RULES: &[RuleSpec] = &[
     ),
     // JSON logged inside a string: `{\"password\":\"hunter2\"}`.
     secret(
-        r#"(?i)[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|_pass)\\"[ \t]*:[ \t]*\\"([^"\\\r\n]{4,256})"#,
+        r#"(?i)[a-z0-9_\-]*(?:password|passwd|passphrase|pwd|(?:db|user|admin|root|smtp|mail|ftp|ssh|mysql|pg|postgres|redis|mongo)_?pass)\\"[ \t]*:[ \t]*\\"([^"\\\r\n]{4,})"#,
         real_password,
     ),
     // ----- HTTP headers -----
@@ -90,11 +93,11 @@ const RULES: &[RuleSpec] = &[
         real_password,
     ),
     secret(
-        concat!(secret_flag!(), r#""((?:[^"\\\r\n]|\\[^\r\n]){4,256})""#),
+        concat!(secret_flag!(), r#""((?:[^"\\\r\n]|\\[^\r\n]){4,})""#),
         real_password,
     ),
     secret(
-        concat!(secret_flag!(), r"'((?:[^'\\\r\n]|\\[^\r\n]){4,256})'"),
+        concat!(secret_flag!(), r"'((?:[^'\\\r\n]|\\[^\r\n]){4,})'"),
         real_password,
     ),
     secret(
@@ -103,14 +106,34 @@ const RULES: &[RuleSpec] = &[
     ),
 ];
 
+/// Every rule needs one of these words. Looking for them first keeps lines
+/// without any (almost all of them) away from a large `RegexSet`.
+const KEYWORDS: &[&str] = &[
+    "pass", // password, passwd, passphrase, db_pass, sshpass, --pass
+    "pwd",
+    "authorization",
+    "bearer",
+    "cookie",
+    "curl",
+    "mysql",
+    "mariadb",
+    "--token",
+    "--secret",
+    "--api-key",
+];
+
 /// Detector built from `RULES`. Compile once, reuse for every input.
 pub struct ContextDetector {
+    keywords: AhoCorasick,
     rules: RuleSet,
 }
 
 impl ContextDetector {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            keywords: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(KEYWORDS)?,
             rules: RuleSet::new(RULES)?,
         })
     }
@@ -122,6 +145,9 @@ impl Detector for ContextDetector {
     }
 
     fn detect(&self, input: &str) -> Vec<Finding> {
+        if !self.keywords.is_match(input) {
+            return Vec::new();
+        }
         self.rules.detect(input)
     }
 }
@@ -137,7 +163,8 @@ const SHORT: usize = 8;
 const NOT_PASSWORDS: &[&str] = &[
     // types and empty values
     "string", "str", "text", "char", "varchar", "bool", "boolean", "int", "null", "none", "nil",
-    "true", "false", "empty", //
+    "true", "false", "empty", "usize", "impl", "unsafe", "extern", "self", "void", "object",
+    "bytes", "option", //
     // states
     "reset", "failed", "wrong", "invalid", "expired", "changed", "missing", "hidden",
     "optional", //
@@ -171,12 +198,13 @@ fn real_password(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     if is_template(value) || masked || value.starts_with(['=', '>', '&']) {
         return None;
     }
+    // `fn f(password: bool)` and `{password: string}` keep their bracket.
+    let word = value.trim_end_matches([')', '}', '?']);
     let code_or_prose = value.len() < SHORT
-        && (value.contains('(')
-            || value.starts_with('/') // `PWD=/tmp`
-            || NOT_PASSWORDS
-                .iter()
-                .any(|word| value.eq_ignore_ascii_case(word)));
+        && (value.contains(['(', '<']) || value.contains("::")
+            // `PWD=/tmp`, `pwd: *mut passwd`, `pw: [u16; 9]`, `p: __u32`
+            || value.starts_with(['/', '*', '[']) || value.starts_with("__")
+            || NOT_PASSWORDS.iter().any(|w| word.eq_ignore_ascii_case(w)));
     (!code_or_prose).then_some(span)
 }
 
@@ -263,11 +291,38 @@ mod tests {
             "password = ask()",
             "password: must be longer",
             "pwd=/tmp",
+            "pwd: *mut passwd,",
+            "pub Password: [u16; 256],",
+            "fn f(password: bool) {}",
+            "password: Vec<u8>,",
+            "password: usize",
+            "render_pass: true_value",
+            "let sizing_pass = active;",
             "Failed password for root",
             "password_min_length: 8",
             "password:",
         ] {
             assert!(found(input).is_empty(), "{input}: {:?}", found(input));
+        }
+    }
+
+    #[test]
+    fn every_rule_has_a_keyword() {
+        // A rule whose context is not in `KEYWORDS` would never run.
+        for input in [
+            "PASSWORD: %VALUE%",
+            "Pwd=%VALUE%",
+            "AUTHORIZATION: basic %VALUE%",
+            "BEARER %VALUE%",
+            "COOKIE: a=%VALUE%",
+            "curl -u a:%VALUE%",
+            "mariadb -p%VALUE%",
+            "x --token %VALUE%",
+            "x --secret %VALUE%",
+            "x --api-key %VALUE%",
+        ] {
+            let input = input.replace("%VALUE%", "abcdef0123456789");
+            assert_eq!(found(&input).len(), 1, "{input}");
         }
     }
 
