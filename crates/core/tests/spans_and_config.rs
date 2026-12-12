@@ -543,3 +543,34 @@ fn a_value_keeps_its_original_placeholder_after_a_category_change() {
     assert_eq!(s.scrub("alice").unwrap(), "[CLIENT_1]");
     assert_eq!(s.vault().rehydrate("[CLIENT_1]").unwrap(), "alice");
 }
+
+#[test]
+fn v0_6_findings_round_trip_under_both_policies() {
+    let plain = "password: hunter2\nAuthorization: Basic dXNlcjpwYXNz\n\
+        -----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\nAbc=\n-----END PRIVATE KEY-----\n\
+        DNI 12345678Z, BSN 111222333\n/home/mrossi/a C:\\Users\\mrossi\\b\n\
+        literals: [SECRET_1] [NATIONAL_ID_1] [USERNAME_1]\n";
+    let json = r#"{"password":99887766,"bsn":111222333,"again":"111222333 BSN 111222333","cwd":"C:\\Users\\mrossi\\x","lit":"[SECRET_1] [NATIONAL_ID_1]"}"#;
+    for policy in [PlaceholderPolicy::Escape, PlaceholderPolicy::Passthrough] {
+        for (format, input) in [(Format::Plain, plain), (Format::Json, json)] {
+            let mut s = Scrubber::with_default_detectors().unwrap();
+            s.set_placeholder_policy(policy);
+            s.reserve_placeholders(input);
+            let mut out = Vec::new();
+            scrub_stream(&mut s, format, input.as_bytes(), &mut out).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            for secret in [
+                "hunter2",
+                "dXNl",
+                "MIIB",
+                "Abc=",
+                "12345678Z",
+                "mrossi",
+                "99887766",
+            ] {
+                assert!(!out.contains(secret), "{policy:?} {secret}: {out}");
+            }
+            assert_eq!(s.vault().rehydrate(&out).unwrap(), input, "{policy:?}");
+        }
+    }
+}
