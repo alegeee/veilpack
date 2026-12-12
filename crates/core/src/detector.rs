@@ -32,8 +32,12 @@ pub enum Category {
     Card,
     /// Phone number: international, Italian mobile, or after a label.
     Phone,
-    /// EU VAT number with a country prefix (DE, FR, NL, BE, AT, PT).
+    /// EU VAT number with a country prefix (see `EuGdprDetector`).
     EuVat,
+    /// National identity number (ES, FR, NL, DE), check digit validated.
+    NationalId,
+    /// Account name found inside a local home-directory path.
+    Username,
     /// A user-defined rule from the config file (`[[custom_rules]]`).
     /// Holds the rule name, which is also the placeholder label (`[TICKET_1]`).
     /// Only `Category::custom` can build one, so its label is always valid
@@ -65,6 +69,8 @@ pub const BUILTIN_LABELS: &[&str] = &[
     "CARD",
     "PHONE",
     "EU_VAT",
+    "NATIONAL_ID",
+    "USERNAME",
 ];
 
 /// Why `name` can't be a custom label, if it can't.
@@ -122,6 +128,8 @@ impl Category {
             Category::Card => "CARD",
             Category::Phone => "PHONE",
             Category::EuVat => "EU_VAT",
+            Category::NationalId => "NATIONAL_ID",
+            Category::Username => "USERNAME",
         }
     }
 }
@@ -206,6 +214,8 @@ mod tests {
             Category::Card,
             Category::Phone,
             Category::EuVat,
+            Category::NationalId,
+            Category::Username,
         ];
         let mut labels: Vec<_> = all.iter().map(|c| c.label()).collect();
         assert!(labels.iter().all(|l| *l == l.to_uppercase()));

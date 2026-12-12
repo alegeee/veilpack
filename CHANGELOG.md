@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+Breaking:
+
+- `NATIONAL_ID` and `USERNAME` are now built-in labels: a `custom_rules`
+  entry with one of these names is rejected.
+- A JSON number in a sensitive field becomes a string in the scrubbed output
+  (`"password": 12345678` → `"password": "[SECRET_1]"`). Rehydrating gives the
+  number back. Before, it was left in clear.
+
+Added:
+
+- `SECRET` from context: short and quoted passwords (`password: hunter2`),
+  `Authorization` and `Cookie` headers, `curl -u`, `mysql -p`, `sshpass -p`
+  and flags like `--password`.
+- Private key blocks are hidden in full, line by line. Before, the short last
+  line could stay in clear.
+- More `API_KEY` formats: GitLab, npm, PyPI, Hugging Face, SendGrid, Google,
+  DigitalOcean, Slack webhooks, OpenAI service account and admin keys.
+- `NATIONAL_ID`: DNI, NIE (Spain), NIR (France), BSN (Netherlands), Steuer-ID
+  (Germany), check digits validated. BSN and Steuer-ID need a label.
+- `USERNAME`: the account name in macOS, Linux and Windows home paths.
+
+Everything 0.5.1 hid is still hidden. `--check` can report more than before.
+Scrubbing takes about 10-25% longer.
+
 ## 0.5.1
 
 - Added `Scrubber::reserve_placeholders`. Under

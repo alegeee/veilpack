@@ -6,6 +6,7 @@
 
 use crate::detector::{Category, Finding};
 use crate::detectors::eu_gdpr::valid_partita_iva;
+use crate::detectors::national_id::valid_labelled;
 use crate::detectors::regex::is_env_reference;
 use crate::pipeline::Scrubber;
 
@@ -30,24 +31,69 @@ const SECRET_SUFFIXES: &[&str] = &[
     "idtoken",
 ];
 /// Names that only count as secret when they are the WHOLE field name.
-const SECRET_EXACT: &[&str] = &["pwd", "pass", "token", "auth", "authorization"];
+const SECRET_EXACT: &[&str] = &[
+    "pwd",
+    "pass",
+    "token",
+    "auth",
+    "authorization",
+    "cookie",
+    "setcookie",
+    "cvv",
+    "cvv2",
+    "cvc",
+    "otp",
+    "pincode",
+];
 /// Partita IVA field names (suffix). The value must also pass the checksum,
 /// so `vat_rate: "22"` is never flagged.
 const PIVA_SUFFIXES: &[&str] = &["partitaiva", "piva", "vat", "vatnumber", "vatno", "vatid"];
+/// Whole names only (`idnr` is short). The value must pass its check digit.
+const NATIONAL_ID_FIELDS: &[&str] = &[
+    "bsn",
+    "burgerservicenummer",
+    "steuerid",
+    "steueridnr",
+    "steueridentifikationsnummer",
+    "idnr",
+];
+
+/// Lowercase ASCII letters and digits only: `DB-Password` -> `dbpassword`.
+fn normalize(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether a JSON NUMBER in this field is a secret, and from how many digits.
+/// Far stricter than `field_hint`: `"tokens": 512`, `"pass": 12` and
+/// `"secrets": 3` are counters, and nobody wants them hidden.
+pub(crate) fn secret_number_min_digits(name: &str) -> Option<usize> {
+    let name = normalize(name);
+    if ["password", "passwd", "passphrase", "pwd"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        Some(4)
+    } else if ["cvv", "cvv2", "cvc", "otp", "pincode"].contains(&name.as_str()) {
+        Some(3)
+    } else {
+        None
+    }
+}
 
 /// What a field name tells us about its value.
 pub(crate) fn field_hint(name: &str) -> Option<Category> {
-    let normalized: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let normalized = normalize(name);
     // Plurals: `api_keys`, `passwords`.
     let singular = normalized.strip_suffix('s').unwrap_or(&normalized);
     let any = |check: &dyn Fn(&str) -> bool| check(&normalized) || check(singular);
 
     if any(&|n| SECRET_EXACT.contains(&n) || SECRET_SUFFIXES.iter().any(|s| n.ends_with(s))) {
         Some(Category::Secret)
+    } else if NATIONAL_ID_FIELDS.contains(&normalized.as_str()) {
+        Some(Category::NationalId)
     } else if any(&|n| PIVA_SUFFIXES.iter().any(|s| n.ends_with(s))) {
         Some(Category::PartitaIva)
     } else {
@@ -72,6 +118,9 @@ pub(crate) fn hint_findings(value: &str, hint: Option<Category>) -> Vec<Finding>
                 .map(|s| vec![Finding::new(s, Category::PartitaIva)])
                 .unwrap_or_default()
         }
+        Some(Category::NationalId) => valid_labelled(value, span)
+            .map(|s| vec![Finding::new(s, Category::NationalId)])
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -179,5 +228,29 @@ mod tests {
         );
         assert!(hint_findings("01234567890", p).is_empty());
         assert!(hint_findings("22", p).is_empty());
+    }
+
+    #[test]
+    fn national_id_fields_need_valid_labeled_values() {
+        for field in [
+            "bsn",
+            "burgerservicenummer",
+            "steuerId",
+            "steueridnr",
+            "steueridentifikationsnummer",
+            "idnr",
+        ] {
+            assert_eq!(field_hint(field), Some(Category::NationalId), "{field}");
+        }
+        assert_eq!(
+            hint_findings("111222333", field_hint("bsn")),
+            vec![Finding::new(0..9, Category::NationalId)]
+        );
+        assert_eq!(
+            hint_findings("86095742719", field_hint("steuerId")),
+            vec![Finding::new(0..11, Category::NationalId)]
+        );
+        assert!(hint_findings("123456789", field_hint("bsn")).is_empty());
+        assert!(hint_findings("86095742718", field_hint("steuerId")).is_empty());
     }
 }

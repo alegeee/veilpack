@@ -17,7 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::config::{Allowlist, Config, CustomDetector};
 use crate::detector::{Category, Detector, Finding};
-use crate::detectors::{EntropyDetector, EuGdprDetector, PiiDetector, RegexDetector};
+use crate::detectors::{
+    ContextDetector, EntropyDetector, EuGdprDetector, NationalIdDetector, PathDetector,
+    PemDetector, PiiDetector, RegexDetector,
+};
 use crate::error::{Result, VeilError};
 use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
 
@@ -35,7 +38,11 @@ pub enum PlaceholderPolicy {
 fn default_detectors() -> Result<Vec<Box<dyn Detector>>> {
     Ok(vec![
         Box::new(RegexDetector::new()?),
+        Box::new(ContextDetector::new()?),
+        Box::new(PemDetector::new()),
         Box::new(EuGdprDetector::new()?),
+        Box::new(NationalIdDetector::new()?),
+        Box::new(PathDetector::new()?),
         Box::new(PiiDetector::new()?),
         Box::new(EntropyDetector::new()),
     ])
@@ -67,17 +74,46 @@ impl fmt::Debug for ValueReport {
 #[derive(Default)]
 struct Recorder {
     index: HashMap<Secret, usize>,
+    /// JSON numbers have placeholders of their own (see `Vault`), so they
+    /// are reported apart from a string with the same text.
+    numbers: HashMap<Secret, usize>,
     values: Vec<ValueReport>,
 }
 
 impl Recorder {
     fn record(&mut self, original: &str, category: Category, placeholder: Option<&str>) {
-        if let Some(&i) = self.index.get(original) {
-            self.values[i].count += 1;
+        Self::add(
+            &mut self.index,
+            &mut self.values,
+            original,
+            category,
+            placeholder,
+        );
+    }
+
+    fn record_number(&mut self, original: &str, category: Category, placeholder: Option<&str>) {
+        Self::add(
+            &mut self.numbers,
+            &mut self.values,
+            original,
+            category,
+            placeholder,
+        );
+    }
+
+    fn add(
+        index: &mut HashMap<Secret, usize>,
+        values: &mut Vec<ValueReport>,
+        original: &str,
+        category: Category,
+        placeholder: Option<&str>,
+    ) {
+        if let Some(&i) = index.get(original) {
+            values[i].count += 1;
             return;
         }
-        self.index.insert(Secret::new(original), self.values.len());
-        self.values.push(ValueReport {
+        index.insert(Secret::new(original), values.len());
+        values.push(ValueReport {
             original: Zeroizing::new(original.to_owned()),
             category,
             placeholder: placeholder.map(str::to_owned),
@@ -226,6 +262,12 @@ impl Scrubber {
         result
     }
 
+    /// Whether a detector with this name is active. `Scrubber::new` callers
+    /// choose their own set, and formats must not add to it.
+    pub(crate) fn has_detector(&self, name: &str) -> bool {
+        self.detectors.iter().any(|d| d.name() == name)
+    }
+
     /// Raw findings from every detector (overlaps included).
     pub fn detect(&self, text: &str) -> Vec<Finding> {
         self.detectors.iter().flat_map(|d| d.detect(text)).collect()
@@ -366,6 +408,19 @@ impl Scrubber {
             }
         }
         Ok(out)
+    }
+
+    /// Replace one JSON number, unless it is on the ignore list or allowlist
+    /// (then `None`). The counterpart of `scrub_findings` for values that are
+    /// not text; the caller writes the placeholder between quotes.
+    pub(crate) fn scrub_number(&mut self, number: &str, category: Category) -> Option<String> {
+        let ignored = self.ignored.contains(number) || self.allowlist.allows(number);
+        let placeholder =
+            (!ignored).then(|| self.vault.replace_number(number, category).to_owned());
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_number(number, category, placeholder.as_deref());
+        }
+        placeholder
     }
 
     /// Run `job` (any formatter) and report the values found, then undo every

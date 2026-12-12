@@ -11,6 +11,7 @@ use std::ops::Range;
 use zeroize::Zeroizing;
 
 use crate::detector::Finding;
+use crate::detectors::pem::{KeyBlock, PemDetector};
 use crate::error::{Result, VeilError};
 use crate::pipeline::Scrubber;
 use crate::vault::placeholder_tokens;
@@ -60,6 +61,10 @@ fn scrub_lines_with<R: BufRead, W: Write>(
     // `Zeroizing` wipes it on drop, also when we leave early via `?`.
     let mut buf = Zeroizing::new(Vec::with_capacity(limits.window + 2 * limits.overlap + 8));
     let mut written = 0; // output bytes so far: where the next unit's spans start
+    // A private key spans many lines, and detectors see one at a time.
+    let mut key_block = scrubber
+        .has_detector(PemDetector::NAME)
+        .then(KeyBlock::default);
     loop {
         buf.clear();
         let stop = fill(&mut reader, &mut buf, limits.window + 1)?;
@@ -67,6 +72,8 @@ fn scrub_lines_with<R: BufRead, W: Write>(
             break; // EOF
         }
         if stop == Stop::Full {
+            // No key has a line this long: whatever block was open is over.
+            key_block = key_block.map(|_| KeyBlock::default());
             scrub_long_line(
                 scrubber,
                 &mut reader,
@@ -79,7 +86,11 @@ fn scrub_lines_with<R: BufRead, W: Write>(
         }
         let line = std::str::from_utf8(&buf).map_err(|_| invalid_utf8())?;
         scrubber.check_cancelled()?;
-        let out = scrubber.scrub(line)?;
+        let mut findings = scrubber.detect(line);
+        if let Some(block) = &mut key_block {
+            findings.extend(block.scan_line(line));
+        }
+        let out = scrubber.scrub_with_findings(line, &findings)?;
         let spans = scrubber.take_pending();
         scrubber.emit(spans, written);
         written += out.len();

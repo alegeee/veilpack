@@ -25,15 +25,31 @@ const RULES: &[RuleSpec] = &[
         pattern: concat!(
             r"\b(?:",
             r"(?:AKIA|ASIA)[0-9A-Z]{16}",     // AWS access key id
-            r"|gh[pousr]_[A-Za-z0-9]{36}",    // GitHub classic tokens
+            r"|gh[pousr]_[A-Za-z0-9]{36,}",   // GitHub classic tokens
             r"|github_pat_[A-Za-z0-9_]{22,}", // GitHub fine-grained
             r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}", // Stripe
-            r"|sk-(?:ant|proj)-[A-Za-z0-9_\-]{20,}", // Anthropic / OpenAI
+            r"|sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]{20,}", // Anthropic / OpenAI
+            r"|gl(?:pat|dt|rt|ptt|cbt|ft|soat)-[A-Za-z0-9_\-]{20,}(?:\.[A-Za-z0-9_\-]+)*", // GitLab
+            r"|npm_[A-Za-z0-9]{36,}",         // npm
+            r"|pypi-[A-Za-z0-9_\-]{50,}",     // PyPI
+            r"|hf_[A-Za-z0-9]{34,}",          // Hugging Face
+            r"|SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43,}", // SendGrid
+            r"|AIza[A-Za-z0-9_\-]{35,}",      // Google API key
+            r"|ya29\.[A-Za-z0-9_\-]{20,}",    // Google OAuth
+            r"|GOCSPX-[A-Za-z0-9_\-]{28,}",   // Google OAuth client secret
+            r"|do[opr]_v1_[a-f0-9]{64}",      // DigitalOcean
             r"|xox[abprs]-[A-Za-z0-9\-]{10,}", // Slack
             r"|eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", // JWT (3 segments)
             r")"
         ),
         capture_group: None,
+        validate: None,
+    },
+    // Hide only the credential path of a Slack webhook; the service URL is useful context.
+    RuleSpec {
+        category: Category::ApiKey,
+        pattern: r"hooks\.slack\.com/services/(T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{20,})",
+        capture_group: Some(1),
         validate: None,
     },
     // `.env` / config / JSON assignments: DB_PASSWORD=..., "api_key": "...".
@@ -355,6 +371,69 @@ mod tests {
     fn api_key_needs_word_boundary_and_jwt_needs_three_segments() {
         assert!(found(&format!("x{}", fake("ghp_", 36))).is_empty());
         assert!(found("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ").is_empty());
+    }
+
+    #[test]
+    fn added_api_token_formats_match_whole_values_and_reject_short_or_near_prefixes() {
+        let tokens = vec![
+            fake("glpat-", 26),
+            fake("gldt-", 26),
+            fake("npm_", 40),
+            fake("pypi-", 55),
+            fake("hf_", 38),
+            format!("SG.{}.{}", "a1B2c3D4e5F6g7H8i9J0k1", "a1B2".repeat(11)),
+            fake("AIza", 39),
+            fake("ya29.", 25),
+            fake("GOCSPX-", 35),
+            format!("do{}", "o_v1_".to_owned() + &"a".repeat(64)),
+            fake("sk-svcacct-", 35),
+            fake("sk-admin-", 35),
+            format!("hooks.slack.com/services/TABC/BDEF/{}", "a".repeat(20)),
+        ];
+        for token in &tokens {
+            for input in [
+                format!("sentence {token} here."),
+                format!("x={token}"),
+                format!("'{token}'"),
+            ] {
+                let expected = if token.starts_with("hooks.slack.com/services/") {
+                    token.split_once("services/").unwrap().1
+                } else {
+                    token.as_str()
+                };
+                assert!(
+                    found(&input)
+                        .iter()
+                        .any(|(c, value)| *c == Category::ApiKey && *value == expected),
+                    "{input}"
+                );
+            }
+        }
+        let short = [
+            fake("ghp_", 35),
+            fake("glpat-", 19),
+            fake("npm_", 35),
+            fake("pypi-", 49),
+            fake("hf_", 33),
+            format!(
+                "SG.{}.{}",
+                "a1B2c3D4e5F6g7H8i9J0",
+                "a1B2".repeat(10) + "a1B"
+            ),
+            fake("AIza", 34),
+            fake("ya29.", 19),
+            fake("GOCSPX-", 27),
+            format!("doo_v1_{}", "a".repeat(63)),
+            fake("sk-svcacct-", 19),
+            fake("sk-admin-", 19),
+            format!("hooks.slack.com/services/TABC/BDEF/{}", "a".repeat(19)),
+        ];
+        for token in short {
+            assert!(found(&token).is_empty(), "{token}");
+        }
+        assert!(found("npm_package_name hf_hub_download pypi-server").is_empty());
+        let github = fake("ghp_", 40);
+        assert_eq!(found(&github), vec![(Category::ApiKey, github.as_str())]);
     }
 
     #[test]
