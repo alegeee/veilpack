@@ -73,6 +73,7 @@ fn priority(category: Category) -> u8 {
         | Category::PartitaIva
         | Category::Card
         | Category::EuVat
+        | Category::TaxId
         | Category::NationalId => 5,
         Category::UrlCredentials => 4,
         Category::ApiKey => 3,

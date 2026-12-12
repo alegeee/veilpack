@@ -159,7 +159,7 @@ impl Detector for PiiDetector {
     }
 }
 
-fn is_word(c: char) -> bool {
+pub(super) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -224,7 +224,7 @@ fn known_network(pan: &[u8]) -> bool {
     visa || mastercard || amex || discover || jcb || diners
 }
 
-fn luhn(pan: &[u8]) -> bool {
+pub(super) fn luhn(pan: &[u8]) -> bool {
     let sum: u32 = pan
         .iter()
         .rev()

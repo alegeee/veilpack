@@ -21,7 +21,9 @@ use std::io::{BufRead, Write};
 use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
-use super::field::{Role, field_hint, findings_for, hint_findings, secret_number_min_digits};
+use super::field::{
+    FieldHint, Role, field_hint, findings_for, hint_findings, secret_number_min_digits,
+};
 use crate::detector::Category;
 use crate::error::Result;
 use crate::pipeline::Scrubber;
@@ -42,7 +44,7 @@ enum Scope {
 
 #[derive(Clone, Copy, Default)]
 struct Hint {
-    value: Option<Category>,
+    value: Option<FieldHint>,
     /// Digits from which a number in this field is a secret, if it can be one.
     number_min_digits: Option<usize>,
 }
@@ -63,11 +65,11 @@ impl Hint {
         }
         // Identity and VAT numbers: the checksum decides, as for strings.
         // `Secret` proves nothing here (`"tokens": 512`).
-        let category = self.value.filter(|c| *c != Category::Secret)?;
-        hint_findings(number, Some(category))
+        let hint = self.value.filter(|h| h.category != Category::Secret)?;
+        hint_findings(number, Some(hint))
             .iter()
             .any(|f| f.span == (0..number.len()))
-            .then_some(category)
+            .then_some(hint.category)
     }
 }
 
