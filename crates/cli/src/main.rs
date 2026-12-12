@@ -3,6 +3,8 @@
 //! Data goes to stdout, messages go to stderr, so `veil scrub` composes with
 //! pipes: `cat prod.log | veil scrub | pbcopy`.
 
+mod hooks;
+mod mcp;
 mod session;
 mod target;
 
@@ -32,6 +34,19 @@ enum Command {
     Scrub(ScrubArgs),
     /// Scrub, then keep the map in RAM and open a prompt to rehydrate the AI's answer.
     Session(SessionArgs),
+    /// Serve an AI agent over MCP (stdin/stdout): it reads and edits the files
+    /// of the current folder and sees placeholders only. The map stays in RAM.
+    Mcp(McpArgs),
+}
+
+#[derive(Args)]
+struct McpArgs {
+    #[command(flatten)]
+    rules: RulesArgs,
+    /// Also answer the hooks of an AI agent, so that what its own tools print
+    /// is scrubbed too.
+    #[arg(long)]
+    hooks: bool,
 }
 
 #[derive(Args)]
@@ -75,6 +90,16 @@ struct CommonArgs {
     /// Input format. Default: guessed from the file extension (plain for stdin).
     #[arg(short, long, value_enum)]
     format: Option<FormatArg>,
+    #[command(flatten)]
+    rules: RulesArgs,
+    /// Print one summary line to stderr: `veil: masked 12 items (5 EMAIL, ...)`.
+    #[arg(long)]
+    summary: bool,
+}
+
+/// What to hide: shared by every command.
+#[derive(Args)]
+struct RulesArgs {
     /// Config file (allowlist, custom rules). Without it, only the user file
     /// ~/.config/veil/config.toml is read, if it exists. A `.veil.toml` in
     /// the current folder is never loaded on its own.
@@ -96,9 +121,6 @@ struct CommonArgs {
     /// Hide everything but these categories, e.g. `--skip IP`. Same names.
     #[arg(long, value_name = "LABELS", value_delimiter = ',')]
     skip: Option<Vec<String>>,
-    /// Print one summary line to stderr: `veil: masked 12 items (5 EMAIL, ...)`.
-    #[arg(long)]
-    summary: bool,
 }
 
 /// The user-level config, the only one loaded without `--config`.
@@ -109,8 +131,8 @@ fn user_config_path() -> Option<PathBuf> {
 /// Explicit `--config`, else the user file if present, else nothing.
 /// Fail-closed: a config that exists but can't be read or parsed is an
 /// error, never silently skipped. Whatever is loaded is announced on stderr.
-fn load_config(common: &CommonArgs) -> CliResult<Option<Config>> {
-    let path = match (&common.config, common.no_config) {
+fn load_config(rules: &RulesArgs) -> CliResult<Option<Config>> {
+    let path = match (&rules.config, rules.no_config) {
         (Some(path), _) => path.clone(),
         (None, true) => return Ok(None),
         (None, false) => match user_config_path() {
@@ -143,23 +165,31 @@ enum Outcome {
 }
 
 fn run(cli: Cli) -> CliResult<Outcome> {
-    let common = match &cli.command {
-        Command::Scrub(args) => &args.common,
-        Command::Session(args) => &args.common,
+    let (rules, summary) = match &cli.command {
+        Command::Scrub(args) => (&args.common.rules, args.common.summary),
+        Command::Session(args) => (&args.common.rules, args.common.summary),
+        Command::Mcp(args) => (&args.rules, false),
     };
-    let mut config = load_config(common)?.unwrap_or_default();
-    if common.only.is_some() || common.skip.is_some() {
+    let mut config = load_config(rules)?.unwrap_or_default();
+    if rules.only.is_some() || rules.skip.is_some() {
         config.categories = CategoryFilter {
-            only: common.only.clone(),
-            skip: common.skip.clone(),
+            only: rules.only.clone(),
+            skip: rules.skip.clone(),
         };
+    }
+    // An agent can't open `/Users/[USERNAME_1]/app`: names in paths stay,
+    // unless the user chose the categories.
+    if matches!(cli.command, Command::Mcp(_))
+        && config.categories.only.is_none()
+        && config.categories.skip.is_none()
+    {
+        config.categories.skip = Some(vec!["USERNAME".to_owned()]);
     }
     let mut scrubber = Scrubber::from_config(&config)?;
     // Something is left in clear on purpose: never silently.
     if let Some(text) = config.categories.describe() {
         eprintln!("veil: {text}");
     }
-    let summary = common.summary;
     match cli.command {
         Command::Scrub(args) => {
             if args.check {
@@ -212,6 +242,11 @@ fn run(cli: Cli) -> CliResult<Outcome> {
                 summary,
             )
             .map(|()| Outcome::Done)
+        }
+        Command::Mcp(args) => {
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(scrubber));
+            session::install_ctrlc_wipe(&shared)?;
+            mcp::run(&shared, args.hooks).map(|()| Outcome::Done)
         }
     }
 }
