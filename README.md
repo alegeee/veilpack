@@ -14,8 +14,9 @@ iban=[IBAN_1]
 - **Offline.** No network code at all. Nothing leaves your machine.
 - **Reversible.** The same value always gets the same placeholder, so the AI
   can reason about it, and `veil session` restores the originals in its answer.
-- **Format-aware.** JSON keys, numbers and escapes stay intact; CSV columns
-  keep their quoting, delimiter and BOM. Field names help: a `password` or
+- **Format-aware.** JSON keys and escapes stay intact, numbers too unless the
+  field is sensitive (`"password": 12345678`); CSV columns keep
+  their quoting, delimiter and BOM. Field names help: a `password` or
   `vat_number` column is scrubbed even when the value looks harmless.
 - **RAM only.** The placeholder map is never written to disk, and is zeroed
   from memory when the session ends (also on Ctrl+C).
@@ -26,14 +27,16 @@ iban=[IBAN_1]
 |---|---|
 | `EMAIL`, `IP` | `mario.rossi@example.com`, IPv4, IPv6 (loopback ignored) |
 | `URL_CREDENTIALS` | the `user:password` part of `postgres://user:password@host` |
-| `API_KEY` | AWS, GitHub, Stripe, Anthropic/OpenAI, Slack tokens, JWTs |
-| `SECRET` | `.env`-style assignments, high-entropy tokens, values of `password`/`token`/… fields |
+| `API_KEY` | AWS, GitHub, GitLab, Stripe, Anthropic/OpenAI, Google, Slack (tokens and webhooks), npm, PyPI, Hugging Face, SendGrid, DigitalOcean, JWTs |
+| `SECRET` | `.env`-style assignments, `password: hunter2`, `Authorization` and `Cookie` headers, `curl -u`, `mysql -p`, whole private keys, high-entropy tokens, values of `password`/`token`/… fields |
 | `IBAN` | checksum-validated (mod-97), country-specific length |
 | `CODICE_FISCALE` | Italian tax code, check letter and omocodia validated |
 | `PARTITA_IVA` | Italian VAT number, check digit validated, only when labelled or `IT`-prefixed |
 | `CARD` | `4111 1111 1111 1111`: Luhn-validated, known network prefix and length |
 | `PHONE` | `+39 347 123 4567`, `347-123-4567`; other shapes only after a label (`tel: 06 1234567`) |
 | `EU_VAT` | `DE136695976`: DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE, ES VAT numbers, check digits validated |
+| `NATIONAL_ID` | Spain (DNI, NIE), France (NIR); Netherlands (BSN) and Germany (Steuer-ID) only after a label or in a field of that name. Check digits validated |
+| `USERNAME` | the account in `/Users/mrossi`, `/home/mrossi`, `C:\Users\mrossi`; not generic ones (`runner`, `ubuntu`, `Public`, …) |
 
 Checksums keep false positives down: a random 11-digit number is not a
 `PARTITA_IVA`, and an IBAN with a wrong check digit is left alone.
@@ -60,7 +63,7 @@ The Linux builds are statically linked against musl: no glibc version
 requirement, so they also run on older distros and in Alpine containers.
 
 ```console
-$ V=v0.3.0 T=x86_64-unknown-linux-musl
+$ V=v0.6.0 T=x86_64-unknown-linux-musl
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
 $ sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -76,7 +79,7 @@ binaries are not notarized: if the archive was downloaded with a browser, run
 Requires Rust 1.88+.
 
 ```console
-$ cargo install --git https://github.com/alegeee/veilpack --tag v0.3.0 veil-cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.6.0 veil-cli
 ```
 
 or from a clone: `cargo install --path crates/cli`.
@@ -124,8 +127,9 @@ $ veil scrub --check --report json ./logs
 {"version":1,"checked":3,"inputs":[{"path":"logs/app.log","findings":[{"line":2,"label":"EMAIL"}],"ignored":1}],"failures":[],"totals":{"EMAIL":1}}
 ```
 
-Exit code `0` = nothing found, `1` = something found, `2` = error. As a
-pre-commit hook, on the staged files:
+Exit code `0` = nothing found, `1` = something found, `2` = error. New
+versions detect more, so a check that passed can start to fail after an
+upgrade. As a pre-commit hook, on the staged files:
 
 ```sh
 git diff --cached --name-only --diff-filter=ACM -z | xargs -0 -n1 veil scrub --check
@@ -221,8 +225,8 @@ into memory in full.
 
 | Input (108 MB synthetic log, 1.3M lines) | Time | Peak RSS |
 |---|---|---|
-| few distinct values | 1.5 s | 11 MB |
-| ~265k distinct values (random IPs + emails) | 1.7 s | 58 MB |
+| few distinct values | 2.3 s | 14 MB |
+| ~265k distinct values (random IPs + emails) | 2.4 s | 62 MB |
 
 Apple Silicon laptop, release build. Reproduce with
 `python3 scripts/gen_bench_log.py bench.log [--few-distinct]` and
@@ -232,10 +236,16 @@ Apple Silicon laptop, release build. Reproduce with
 
 - Detection is pattern-based (regex, checksums, entropy): no NER, so names
   and street addresses in free text are not detected.
-- Numbers under sensitive JSON fields are kept as numbers (not scrubbed).
+- A JSON number is hidden only in a password, one-time code, card code or
+  identity number field, and becomes a string in the output
+  (`"password": "[SECRET_1]"`). `veil session` restores the number.
+  Other numbers stay as they are.
+- A short password (under 8 characters) that is also a common word of code or
+  logs (`password: string`, `password: expired`) is left in clear.
 - Only UTF-8 input, except CSV cells, which fall back to Windows-1252.
 - Plain text scans lines longer than 1 MiB in windows, so memory stays
-  bounded (a 160 MB one-line file peaks at about 46 MB). A cut never falls
+  bounded (a 160 MB one-line file full of sensitive values
+  peaks at about 56 MB). A cut never falls
   inside a value; one value longer than 64 MiB is an error, not cut.
 - JSON and NDJSON still read each document whole. For a huge one-line JSON
   dump, use `-f plain` (the JSON-aware rules for sensitive field names then
