@@ -1,7 +1,7 @@
 //! EU/GDPR preset: IBAN (ISO 13616), Italian Codice Fiscale and Partita IVA,
-//! and VAT numbers of DE, FR, NL, BE, AT, PT, PL, DK, FI, SE, LU, IE and ES
-//! (`EU_VAT`). Irish numbers in the pre-2013 shape (digit, letter, 5 digits,
-//! letter) are not detected.
+//! and the VAT numbers of the 26 other EU member states (`EU_VAT`). Irish
+//! numbers in the pre-2013 shape (digit, letter, 5 digits, letter) are not
+//! detected.
 //!
 //! Every candidate is confirmed by its checksum, so random look-alikes are
 //! rejected. Built on the shared two-stage engine in `rules.rs`: inputs with
@@ -126,6 +126,85 @@ const RULES: &[RuleSpec] = &[
         capture_group: None,
         validate: Some(valid_es),
     },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bEL ?[0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_el),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bCZ ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_cz),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bHU ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_hu),
+    },
+    // 6 to 10 digits: `RO12` would be too common, so shorter numbers are out.
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bRO ?[1-9][0-9]{5,9}\b",
+        capture_group: None,
+        validate: Some(valid_ro),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bHR ?[0-9]{11}\b",
+        capture_group: None,
+        validate: Some(valid_hr),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bSK ?[1-9][0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_sk),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bSI ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_si),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bBG ?[0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_bg),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bEE ?[0-9]{9}\b",
+        capture_group: None,
+        validate: Some(valid_ee),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bLV ?[0-9]{11}\b",
+        capture_group: None,
+        validate: Some(valid_lv),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bLT ?[0-9]{9}(?:[0-9]{3})?\b",
+        capture_group: None,
+        validate: Some(valid_lt),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bMT ?[0-9]{8}\b",
+        capture_group: None,
+        validate: Some(valid_mt),
+    },
+    RuleSpec {
+        category: Category::EuVat,
+        pattern: r"\bCY ?[0-9]{8}[A-Z]\b",
+        capture_group: None,
+        validate: Some(valid_cy),
+    },
 ];
 
 /// Detects EU/Italian identifiers validated by checksum.
@@ -153,23 +232,27 @@ impl Detector for EuGdprDetector {
 
 // ---------- IBAN ----------
 
-/// Official IBAN length per country (SEPA area + common neighbours).
+/// IBAN length of every country in the IBAN registry.
 fn iban_length(country: &str) -> Option<usize> {
     let len = match country {
         "NO" => 15,
         "BE" => 16,
-        "DK" | "FI" | "NL" => 18,
-        "SI" => 19,
-        "AT" | "EE" | "LT" | "LU" => 20,
+        "DK" | "FI" | "FK" | "FO" | "GL" | "NL" | "SD" => 18,
+        "MK" | "SI" => 19,
+        "AT" | "BA" | "EE" | "KZ" | "LT" | "LU" | "MN" | "XK" => 20,
         "CH" | "HR" | "LI" | "LV" => 21,
-        "BG" | "DE" | "GB" | "IE" | "VA" => 22,
-        "GI" => 23,
-        "AD" | "CZ" | "ES" | "RO" | "SE" | "SK" => 24,
-        "PT" => 25,
-        "IS" => 26,
-        "FR" | "GR" | "IT" | "MC" | "SM" => 27,
-        "CY" | "HU" | "PL" => 28,
-        "MT" => 31,
+        "BG" | "BH" | "CR" | "DE" | "GB" | "GE" | "IE" | "ME" | "RS" | "VA" => 22,
+        "AE" | "GI" | "IL" | "IQ" | "OM" | "SO" | "TL" => 23,
+        "AD" | "CZ" | "ES" | "MD" | "PK" | "RO" | "SA" | "SE" | "SK" | "TN" | "VG" => 24,
+        "LY" | "PT" | "ST" => 25,
+        "IS" | "TR" => 26,
+        "BI" | "DJ" | "FR" | "GR" | "IT" | "MC" | "MR" | "SM" => 27,
+        "AL" | "AZ" | "BY" | "CY" | "DO" | "GT" | "HN" | "HU" | "LB" | "NI" | "PL" | "SV" => 28,
+        "BR" | "EG" | "PS" | "QA" | "UA" => 29,
+        "JO" | "KW" | "MU" | "YE" => 30,
+        "MT" | "SC" => 31,
+        "LC" => 32,
+        "RU" => 33,
         _ => return None,
     };
     Some(len)
@@ -320,6 +403,40 @@ fn vat_digits<const N: usize>(input: &str, span: &Range<usize>) -> Option<[u8; N
     (n == N).then_some(out)
 }
 
+/// Up to `N` digits of a VAT candidate, and how many there were: Romania and
+/// Lithuania accept more than one length.
+fn vat_digits_var<const N: usize>(input: &str, span: &Range<usize>) -> Option<([u8; N], usize)> {
+    let mut out = [0u8; N];
+    let mut n = 0;
+    for b in input.get(span.clone())?.bytes().filter(u8::is_ascii_digit) {
+        *out.get_mut(n)? = b - b'0';
+        n += 1;
+    }
+    Some((out, n))
+}
+
+/// Weighted sum over the shorter of the two slices (no heap, no copy).
+fn weighted_sum(digits: &[u8], weights: &[u32]) -> u32 {
+    digits
+        .iter()
+        .zip(weights)
+        .map(|(&x, &w)| u32::from(x) * w)
+        .sum()
+}
+
+/// ISO 7064 MOD 11,10 check digit of `body` (Germany, Croatia).
+fn iso7064_mod11_10(body: &[u8]) -> u8 {
+    let mut p = 10u32;
+    for &x in body {
+        let s = match (u32::from(x) + p) % 10 {
+            0 => 10,
+            s => s,
+        };
+        p = (2 * s) % 11;
+    }
+    ((11 - p) % 10) as u8
+}
+
 fn number(digits: &[u8]) -> u64 {
     digits.iter().fold(0, |n, &d| n * 10 + u64::from(d))
 }
@@ -327,15 +444,7 @@ fn number(digits: &[u8]) -> u64 {
 /// Germany: ISO 7064 MOD 11,10 over the first 8 digits gives the 9th.
 fn valid_de(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     let d = vat_digits::<9>(input, &span)?;
-    let mut p = 10u32;
-    for &x in &d[..8] {
-        let s = match (u32::from(x) + p) % 10 {
-            0 => 10,
-            s => s,
-        };
-        p = (2 * s) % 11;
-    }
-    ((11 - p) % 10 == u32::from(d[8])).then_some(span)
+    (iso7064_mod11_10(&d[..8]) == d[8]).then_some(span)
 }
 
 /// France: numeric key = (12 + 3 × (SIREN mod 97)) mod 97.
@@ -548,6 +657,152 @@ fn valid_es(input: &str, span: Range<usize>) -> Option<Range<usize>> {
     valid.then_some(span)
 }
 
+/// Greece: weights 256,128,...,2 on the first 8 digits; the check digit is
+/// `sum mod 11 mod 10`.
+fn valid_el(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<9>(input, &span)?;
+    let weights: [u32; 8] = std::array::from_fn(|i| 256 >> i);
+    (weighted_sum(&d[..8], &weights) % 11 % 10 == u32::from(d[8])).then_some(span)
+}
+
+/// Czechia (8-digit legal entities): weights 8..2 on the first 7 digits;
+/// `(11 - sum mod 11) mod 10` is the check digit.
+fn valid_cz(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let check = (11 - weighted_sum(&d[..7], &[8, 7, 6, 5, 4, 3, 2]) % 11) % 10;
+    (check == u32::from(d[7])).then_some(span)
+}
+
+/// Hungary: weights 9,7,3,1,9,7,3 on the first 7 digits;
+/// `(10 - sum mod 10) mod 10` is the check digit.
+fn valid_hu(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let check = (10 - weighted_sum(&d[..7], &[9, 7, 3, 1, 9, 7, 3]) % 10) % 10;
+    (check == u32::from(d[7])).then_some(span)
+}
+
+/// Romania: 6 to 10 digits. Weights 7,5,3,2,1,7,5,3,2 are aligned from the left
+/// of the 9-digit body, so short numbers use the tail of the sequence; the
+/// check digit is `(sum × 10) mod 11 mod 10`.
+fn valid_ro(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let (d, n) = vat_digits_var::<10>(input, &span)?;
+    if !(6..=10).contains(&n) {
+        return None;
+    }
+    const WEIGHTS: [u32; 9] = [7, 5, 3, 2, 1, 7, 5, 3, 2];
+    let body = &d[..n - 1];
+    let sum = weighted_sum(body, &WEIGHTS[9 - body.len()..]);
+    ((sum * 10) % 11 % 10 == u32::from(d[n - 1])).then_some(span)
+}
+
+/// Croatia: ISO 7064 MOD 11,10 over the first 10 digits.
+fn valid_hr(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<11>(input, &span)?;
+    (iso7064_mod11_10(&d[..10]) == d[10]).then_some(span)
+}
+
+/// Slovakia: the 10 digits are divisible by 11 and the 3rd digit is 2, 3, 4,
+/// 7, 8 or 9 (a legal-entity range).
+fn valid_sk(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<10>(input, &span)?;
+    let structure_ok = matches!(d[2], 2 | 3 | 4 | 7 | 8 | 9);
+    (structure_ok && number(&d).is_multiple_of(11)).then_some(span)
+}
+
+/// Slovenia: weights 8..2 on the first 7 digits; `11 - sum mod 11` is the check
+/// digit, 10 is written 0 and 11 is never issued.
+fn valid_si(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let check = 11 - weighted_sum(&d[..7], &[8, 7, 6, 5, 4, 3, 2]) % 11;
+    (check != 11 && check % 10 == u32::from(d[7])).then_some(span)
+}
+
+/// Bulgaria (9-digit legal entities): weights 1..8 on the first 8 digits modulo
+/// 11; when that gives 10, weights 3..10 are tried instead.
+fn valid_bg(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<9>(input, &span)?;
+    let mut rem = weighted_sum(&d[..8], &[1, 2, 3, 4, 5, 6, 7, 8]) % 11;
+    if rem == 10 {
+        rem = weighted_sum(&d[..8], &[3, 4, 5, 6, 7, 8, 9, 10]) % 11;
+    }
+    (rem % 10 == u32::from(d[8])).then_some(span)
+}
+
+/// Estonia: weights 3,7,1 repeated on the first 8 digits;
+/// `(10 - sum mod 10) mod 10` is the check digit.
+fn valid_ee(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<9>(input, &span)?;
+    let sum = weighted_sum(&d[..8], &[3, 7, 1, 3, 7, 1, 3, 7]);
+    ((10 - sum % 10) % 10 == u32::from(d[8])).then_some(span)
+}
+
+/// Latvia (legal entities only, first digit above 3): weights
+/// 9,1,4,8,3,10,2,5,7,6; the sum plus the check digit is 3 modulo 11.
+fn valid_lv(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<11>(input, &span)?;
+    if d[0] <= 3 {
+        return None;
+    }
+    let sum = weighted_sum(&d[..10], &[9, 1, 4, 8, 3, 10, 2, 5, 7, 6]);
+    ((sum + u32::from(d[10])) % 11 == 3).then_some(span)
+}
+
+/// Lithuania: 9 or 12 digits, the second-to-last always 1. Weights cycle
+/// 1..9; when the remainder is 10 the cycle starts at 3 instead, and a second
+/// 10 is written 0.
+fn valid_lt(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let (d, n) = vat_digits_var::<12>(input, &span)?;
+    if !matches!(n, 9 | 12) || d[n - 2] != 1 {
+        return None;
+    }
+    let body = &d[..n - 1];
+    let mut rem = weighted_sum_cyclic(body, 1) % 11;
+    if rem == 10 {
+        rem = weighted_sum_cyclic(body, 3) % 11;
+    }
+    (rem % 10 == u32::from(d[n - 1])).then_some(span)
+}
+
+/// Weights cycle over 1..=9 starting at `first` (1 or 3): 1,2,...,9,1,2,...
+fn weighted_sum_cyclic(digits: &[u8], first: u32) -> u32 {
+    digits
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| u32::from(x) * (((first - 1 + i as u32) % 9) + 1))
+        .sum()
+}
+
+/// Malta: weights 3,4,6,7,8,9 on the first 6 digits; two check digits,
+/// `37 - sum mod 37` (01 to 37).
+fn valid_mt(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let d = vat_digits::<8>(input, &span)?;
+    let check = 37 - weighted_sum(&d[..6], &[3, 4, 6, 7, 8, 9]) % 37;
+    (check == 10 * u32::from(d[6]) + u32::from(d[7])).then_some(span)
+}
+
+/// Cyprus: 8 digits and a letter. The 1st, 3rd, 5th and 7th digit go through a
+/// fixed table before they are summed; `mod 26` gives the letter, A = 0.
+fn valid_cy(input: &str, span: Range<usize>) -> Option<Range<usize>> {
+    const ODD: [u32; 10] = [1, 0, 5, 7, 9, 13, 15, 17, 19, 21];
+    let d = vat_digits::<8>(input, &span)?;
+    let letter = *input.get(span.clone())?.as_bytes().last()?;
+    if !letter.is_ascii_uppercase() {
+        return None;
+    }
+    let sum: u32 = d
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            if i % 2 == 0 {
+                ODD[usize::from(x)]
+            } else {
+                u32::from(x)
+            }
+        })
+        .sum();
+    (b'A' + (sum % 26) as u8 == letter).then_some(span)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +815,17 @@ mod tests {
         "GB82WEST12345698765432",
         "FR1420041010050500013M02606",
         "ES9121000418450200051332",
+        "NO9386011117947",
+        "SA0380000000608010167519",
+        "AE070331234567890123456",
+        "BR1800360305000010009795493C1",
+        "TR330006100519786457841326",
+        "KZ86125KZT5004100100",
+        "UA213223130000026007233566001",
+        "PK36SCBL0000001123456702",
+        "MU17BOMM0101101030300200000MUR",
+        "LC55HEMM000100010012001200023015",
+        "RU0304452522540817810538091310419",
     ];
     const CF: &str = "RSSMRA85T10A562S";
     const CF_OMOCODE: &str = "RSSMRA85T10A56NH"; // last digit 2 -> N
@@ -789,6 +1055,99 @@ mod tests {
             assert!(found(&vat.to_lowercase()).is_empty(), "{vat}");
             assert!(found(&format!("X{vat}")).is_empty(), "{vat} inside a word");
         }
+    }
+
+    /// `(valid sample, the same with the last character changed)` pairs.
+    /// Check digits cross-checked with an independent implementation.
+    const NEW_VATS: &[(&str, &str)] = &[
+        ("EL094259216", "EL094259217"),
+        ("CZ25123891", "CZ25123892"),
+        ("HU12892312", "HU12892313"),
+        ("RO18547290", "RO18547291"),
+        ("HR33392005961", "HR33392005962"),
+        ("SK2022749619", "SK2022749610"),
+        ("SI50223054", "SI50223055"),
+        ("BG175074752", "BG175074753"),
+        ("EE100931558", "EE100931559"),
+        ("LV40003521600", "LV40003521601"),
+        ("LT119511515", "LT119511516"),
+        ("LT100001919017", "LT100001919018"),
+        ("MT11679112", "MT11679113"),
+        ("CY10259033P", "CY10259033Q"),
+    ];
+
+    #[test]
+    fn new_eu_vat_found_with_and_without_space() {
+        for (vat, _) in NEW_VATS {
+            assert_eq!(
+                found(&format!("VAT {vat}.")),
+                vec![(Category::EuVat, *vat)],
+                "{vat}"
+            );
+            // At most one space after the prefix; the whole thing is redacted.
+            let spaced = format!("{} {}", &vat[..2], &vat[2..]);
+            assert_eq!(
+                found(&format!("id: {spaced}")),
+                vec![(Category::EuVat, spaced.as_str())],
+                "{vat}"
+            );
+            assert!(found(&format!("{}  {}", &vat[..2], &vat[2..])).is_empty());
+        }
+    }
+
+    #[test]
+    fn new_eu_vat_wrong_check_lowercase_or_longer_token_rejected() {
+        for (vat, bad) in NEW_VATS {
+            assert!(found(bad).is_empty(), "{bad}");
+            assert!(found(&vat.to_lowercase()).is_empty(), "{vat} lowercase");
+            assert!(found(&format!("X{vat}")).is_empty(), "{vat} inside a word");
+            assert!(found(&format!("{vat}0")).is_empty(), "{vat} plus a digit");
+        }
+    }
+
+    /// The remainders each country treats in its own way. The numbers come from
+    /// an independent implementation of the published rules.
+    #[test]
+    fn eu_vat_special_remainders() {
+        for vat in [
+            "SI29774080",  // check 10 is written 0
+            "MT12252037",  // remainder 0 gives 37
+            "LT765402414", // second set of weights
+            "LT539436110", // second set of weights, 10 is written 0
+            "BG911748515", // second set of weights
+            "RO729086",    // shortest accepted
+        ] {
+            assert_eq!(found(vat), vec![(Category::EuVat, vat)], "{vat}");
+        }
+        for vat in [
+            "SI55672311",    // check 11 is never issued
+            "MT15310700",    // 37, never 00
+            "LV52262393760", // check 10 is never issued
+            "SK0731224252",  // never starts with 0
+        ] {
+            assert!(found(vat).is_empty(), "{vat}");
+        }
+    }
+
+    #[test]
+    fn romania_requires_at_least_six_digits() {
+        // Shorter numbers exist, but `RO12` and the like are too common.
+        assert!(found("RO185473").is_empty()); // 6 digits, wrong check
+        assert!(found("RO12").is_empty());
+        assert!(found("RO12345").is_empty());
+    }
+
+    #[test]
+    fn lithuania_requires_the_fixed_penultimate_digit() {
+        // Same digits as the sample, but the second-to-last is not 1.
+        assert!(found("LT119511525").is_empty());
+        assert!(found("LT100001919027").is_empty());
+    }
+
+    #[test]
+    fn latvia_requires_a_company_first_digit() {
+        // Natural persons (first digit <= 3) are not legal entities.
+        assert!(found("LV30003521600").is_empty());
     }
 
     // ----- end to end -----
