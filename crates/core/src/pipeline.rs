@@ -134,6 +134,8 @@ pub struct Scrubber {
     cancel: Option<Arc<AtomicBool>>,
     /// Values from the config file that always stay in clear.
     allowlist: Allowlist,
+    /// Labels to look for (`None`: all), from the config's `[categories]`.
+    enabled: Option<Vec<String>>,
     /// Span recording, on only inside `scrub_with_spans` /
     /// `scrub_stream_with_spans`. `pending`: spans of the last scrubbed unit,
     /// relative to that unit's output; `emitted`: spans already placed in the
@@ -152,20 +154,22 @@ impl Scrubber {
             recorder: None,
             cancel: None,
             allowlist: Allowlist::default(),
+            enabled: None,
             pending: None,
             emitted: None,
             placeholder_policy: PlaceholderPolicy::Escape,
         }
     }
 
-    /// Default detectors plus the config's custom rules and allowlist.
+    /// Default detectors plus the config's custom rules, allowlist and choice
+    /// of categories.
     pub fn from_config(config: &Config) -> Result<Self> {
         let mut scrubber = Self::with_default_detectors()?;
         scrubber.set_config(config)?;
         Ok(scrubber)
     }
 
-    /// Replace the detector set and allowlist atomically while retaining the
+    /// Replace the detector set, allowlist and categories atomically while retaining the
     /// vault, job state, cancellation flag, span recorder and placeholder policy.
     pub fn set_config(&mut self, config: &Config) -> Result<()> {
         config.allowlist.validate()?;
@@ -175,9 +179,11 @@ impl Scrubber {
             detectors.push(Box::new(custom));
         }
         let allowlist = config.allowlist.clone();
+        let enabled = config.categories.enabled(&config.custom_rules)?;
 
         self.detectors = detectors;
         self.allowlist = allowlist;
+        self.enabled = enabled;
         Ok(())
     }
 
@@ -268,9 +274,23 @@ impl Scrubber {
         self.detectors.iter().any(|d| d.name() == name)
     }
 
-    /// Raw findings from every detector (overlaps included).
+    /// Whether findings of this category are to be hidden. Every source of
+    /// findings asks here, BEFORE overlaps are merged: a category that is off
+    /// must not lend its label or its span to a neighbour. Literal
+    /// placeholders don't ask: they are what makes the round trip exact.
+    pub(crate) fn wants(&self, category: Category) -> bool {
+        self.enabled
+            .as_ref()
+            .is_none_or(|labels| labels.iter().any(|label| label == category.label()))
+    }
+
+    /// Raw findings from every detector (overlaps included), in the
+    /// categories the config asks for.
     pub fn detect(&self, text: &str) -> Vec<Finding> {
-        self.detectors.iter().flat_map(|d| d.detect(text)).collect()
+        let mut findings: Vec<Finding> =
+            self.detectors.iter().flat_map(|d| d.detect(text)).collect();
+        findings.retain(|f| self.wants(f.category));
+        findings
     }
 
     /// Like `scrub`, also returning where each placeholder sits in the output

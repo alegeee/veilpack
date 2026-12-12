@@ -1,5 +1,5 @@
 //! Optional user configuration (`.veil.toml`): an allowlist of values that
-//! must stay in clear, and custom detection rules.
+//! must stay in clear, custom detection rules, and which categories to hide.
 //!
 //! ```toml
 //! [allowlist]
@@ -10,6 +10,9 @@
 //! [[custom_rules]]
 //! name    = "TICKET"            # placeholder label: [TICKET_1]
 //! pattern = 'JIRA-\d+'          # Rust `regex` syntax: linear time, no backtracking
+//!
+//! [categories]
+//! only = ["secrets", "TICKET"]  # or: skip = ["IP"]
 //! ```
 //!
 //! Parsing is strict (unknown keys are errors) so a typo can't silently
@@ -19,7 +22,7 @@
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
-use crate::detector::{Category, Detector, Finding, custom_label_error};
+use crate::detector::{BUILTIN_LABELS, Category, Detector, Finding, custom_label_error};
 use crate::error::{Result, VeilError};
 
 /// Compiled-size cap for one custom pattern: a typo like `\w{1000}{1000}`
@@ -34,7 +37,22 @@ pub struct Config {
     pub allowlist: Allowlist,
     #[serde(default)]
     pub custom_rules: Vec<CustomRule>,
+    #[serde(default)]
+    pub categories: CategoryFilter,
 }
+
+/// Which categories to hide: all of them by default, or `only` some, or all
+/// but the ones to `skip`. Names are placeholder labels (`EMAIL`, or the name
+/// of a custom rule) and the group `secrets`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryFilter {
+    pub only: Option<Vec<String>>,
+    pub skip: Option<Vec<String>>,
+}
+
+/// What the group `secrets` stands for.
+const SECRETS: &[&str] = &["API_KEY", "SECRET", "URL_CREDENTIALS"];
 
 /// Values never scrubbed, whatever detector flags them.
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -69,8 +87,77 @@ impl Config {
             toml::from_str(text).map_err(|e| VeilError::Config(e.to_string().trim().to_owned()))?;
         config.allowlist.validate()?;
         CustomDetector::new(&config.custom_rules)?;
+        config.categories.enabled(&config.custom_rules)?;
         Ok(config)
     }
+}
+
+impl CategoryFilter {
+    /// Labels to look for, or `None` for all of them. Fail-closed: a typo in
+    /// `skip` or `only` is an error, never a category silently on or off.
+    pub(crate) fn enabled(&self, rules: &[CustomRule]) -> Result<Option<Vec<String>>> {
+        let (names, only) = match (&self.only, &self.skip) {
+            (None, None) => return Ok(None),
+            (Some(names), None) => (names, true),
+            (None, Some(names)) => (names, false),
+            (Some(_), Some(_)) => {
+                return Err(VeilError::Config(
+                    "categories: use either `only` or `skip`, not both".to_owned(),
+                ));
+            }
+        };
+        let known = BUILTIN_LABELS
+            .iter()
+            .copied()
+            .chain(rules.iter().map(|rule| rule.name.as_str()));
+        let all: Vec<&str> = known.collect();
+        let listed = expand(names);
+        if listed.is_empty() {
+            return Err(VeilError::Config("categories: empty list".to_owned()));
+        }
+        if let Some(unknown) = listed.iter().find(|name| !all.contains(name)) {
+            return Err(VeilError::Config(format!(
+                "categories: unknown category {unknown:?} (known: secrets, {})",
+                all.join(", ")
+            )));
+        }
+        let enabled: Vec<String> = all
+            .into_iter()
+            .filter(|label| listed.contains(label) == only)
+            .map(str::to_owned)
+            .collect();
+        if enabled.is_empty() {
+            return Err(VeilError::Config(
+                "categories: every category is skipped".to_owned(),
+            ));
+        }
+        Ok(Some(enabled))
+    }
+
+    /// `only looking for: API_KEY, SECRET` or `not looking for: IP`, for
+    /// telling the user that something is left in clear on purpose.
+    pub fn describe(&self) -> Option<String> {
+        match (&self.only, &self.skip) {
+            (Some(names), _) => Some(format!("only looking for: {}", expand(names).join(", "))),
+            (_, Some(names)) => Some(format!("not looking for: {}", expand(names).join(", "))),
+            _ => None,
+        }
+    }
+}
+
+/// Replaces the group `secrets` with its labels and drops repetitions.
+fn expand(names: &[String]) -> Vec<&str> {
+    let mut labels = Vec::new();
+    for name in names {
+        let group = if name == "secrets" { SECRETS } else { &[] };
+        let single = group.is_empty().then_some(name.as_str());
+        for label in group.iter().copied().chain(single) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    labels
 }
 
 impl Allowlist {
@@ -231,6 +318,36 @@ mod tests {
     fn empty_file_is_a_valid_empty_config() {
         let c = Config::from_toml("").unwrap();
         assert!(c.allowlist.is_empty() && c.custom_rules.is_empty());
+    }
+
+    #[test]
+    fn category_filter() {
+        let enabled = |text: &str| {
+            let c = Config::from_toml(text).unwrap();
+            c.categories.enabled(&c.custom_rules).unwrap()
+        };
+        assert_eq!(enabled(""), None);
+        assert_eq!(
+            enabled("[categories]\nonly = [\"IBAN\", \"secrets\", \"SECRET\"]").unwrap(),
+            ["URL_CREDENTIALS", "API_KEY", "SECRET", "IBAN"]
+        );
+        let rule = "[[custom_rules]]\nname = \"TICKET\"\npattern = 'JIRA'\n";
+        assert_eq!(
+            enabled(&format!("{rule}[categories]\nonly = [\"TICKET\"]")).unwrap(),
+            ["TICKET"]
+        );
+        let skipped = enabled(&format!("{rule}[categories]\nskip = [\"secrets\"]")).unwrap();
+        assert_eq!(skipped.len(), BUILTIN_LABELS.len() + 1 - SECRETS.len());
+        assert!(skipped.contains(&"TICKET".to_owned()));
+        assert!(!skipped.contains(&"API_KEY".to_owned()));
+
+        assert!(err("[categories]\nonly = [\"EMIAL\"]").contains("unknown category \"EMIAL\""));
+        assert!(err("[categories]\nskip = [\"TICKET\"]").contains("unknown category"));
+        assert!(err("[categories]\nonly = []").contains("empty list"));
+        assert!(err("[categories]\nonly = [\"IP\"]\nskip = [\"IBAN\"]").contains("not both"));
+        assert!(err("[categories]\nonly_ = [\"IP\"]").contains("unknown field"));
+        let all = format!("[categories]\nskip = {BUILTIN_LABELS:?}");
+        assert!(err(&all).contains("every category is skipped"));
     }
 
     #[test]

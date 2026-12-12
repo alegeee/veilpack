@@ -12,7 +12,7 @@ pub mod pipeline;
 pub mod vault;
 pub mod walker;
 
-pub use config::{Allowlist, Config, CustomDetector, CustomRule};
+pub use config::{Allowlist, CategoryFilter, Config, CustomDetector, CustomRule};
 pub use detector::{BUILTIN_LABELS, Category, CustomLabel, Detector, Finding};
 pub use detectors::{
     ContextDetector, EntropyDetector, EuGdprDetector, NationalIdDetector, PathDetector,

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use veil_core::{Config, Format, Scrubber};
+use veil_core::{CategoryFilter, Config, Format, Scrubber};
 
 use crate::target::CliResult;
 
@@ -83,6 +83,19 @@ struct CommonArgs {
     /// Ignore ~/.config/veil/config.toml.
     #[arg(long)]
     no_config: bool,
+    /// Hide only these categories, e.g. `--only secrets,IBAN`. Names are the
+    /// placeholder labels, custom rules included, plus the group `secrets`
+    /// (API_KEY, SECRET, URL_CREDENTIALS). Replaces `[categories]` of the config.
+    #[arg(
+        long,
+        value_name = "LABELS",
+        value_delimiter = ',',
+        conflicts_with = "skip"
+    )]
+    only: Option<Vec<String>>,
+    /// Hide everything but these categories, e.g. `--skip IP`. Same names.
+    #[arg(long, value_name = "LABELS", value_delimiter = ',')]
+    skip: Option<Vec<String>>,
     /// Print one summary line to stderr: `veil: masked 12 items (5 EMAIL, ...)`.
     #[arg(long)]
     summary: bool,
@@ -134,10 +147,18 @@ fn run(cli: Cli) -> CliResult<Outcome> {
         Command::Scrub(args) => &args.common,
         Command::Session(args) => &args.common,
     };
-    let mut scrubber = match load_config(common)? {
-        Some(config) => Scrubber::from_config(&config)?,
-        None => Scrubber::with_default_detectors()?,
-    };
+    let mut config = load_config(common)?.unwrap_or_default();
+    if common.only.is_some() || common.skip.is_some() {
+        config.categories = CategoryFilter {
+            only: common.only.clone(),
+            skip: common.skip.clone(),
+        };
+    }
+    let mut scrubber = Scrubber::from_config(&config)?;
+    // Something is left in clear on purpose: never silently.
+    if let Some(text) = config.categories.describe() {
+        eprintln!("veil: {text}");
+    }
     let summary = common.summary;
     match cli.command {
         Command::Scrub(args) => {

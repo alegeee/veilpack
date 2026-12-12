@@ -569,3 +569,61 @@ fn a_bad_config_fails_closed_with_a_readable_error() {
     let both = veil(&["scrub", "--config", path_str(&cfg), "--no-config"], "");
     assert!(!both.status.success());
 }
+
+// ---------- --only / --skip (v0.7.0) ----------
+
+#[test]
+fn only_and_skip_choose_the_categories_and_say_so() {
+    let input = "a@x.io 10.1.2.3\n";
+    let only = veil(&["scrub", "--no-config", "--only", "IP"], input);
+    assert_eq!(stdout(&only), "a@x.io [IP_1]\n");
+    assert!(stderr(&only).contains("veil: only looking for: IP\n"));
+
+    let skip = veil(&["scrub", "--no-config", "--skip", "IP,IBAN"], input);
+    assert_eq!(stdout(&skip), "[EMAIL_1] 10.1.2.3\n");
+    assert!(stderr(&skip).contains("veil: not looking for: IP, IBAN\n"));
+
+    let check = veil(
+        &["scrub", "--no-config", "--check", "--only", "secrets"],
+        input,
+    );
+    assert_eq!(check.status.code(), Some(0));
+    assert!(stderr(&check).contains("only looking for: API_KEY, SECRET, URL_CREDENTIALS"));
+}
+
+#[test]
+fn category_flags_replace_the_config_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("veil.toml");
+    fs::write(
+        &cfg,
+        "[categories]\nonly = [\"IP\"]\n[[custom_rules]]\nname = \"TICKET\"\npattern = 'JIRA-\\d+'\n",
+    )
+    .unwrap();
+    let input = "a@x.io 10.1.2.3 JIRA-7\n";
+    let from_file = veil(&["scrub", "--config", path_str(&cfg)], input);
+    assert_eq!(stdout(&from_file), "a@x.io [IP_1] JIRA-7\n");
+    let flag = veil(
+        &["scrub", "--config", path_str(&cfg), "--only", "TICKET"],
+        input,
+    );
+    assert_eq!(stdout(&flag), "a@x.io 10.1.2.3 [TICKET_1]\n");
+}
+
+#[test]
+fn bad_category_choices_fail_before_any_output() {
+    for (args, message) in [
+        (&["--only", "EMIAL"][..], "unknown category \"EMIAL\""),
+        (&["--only", ""][..], "unknown category"),
+        (
+            &["--only", "IP", "--skip", "IBAN"][..],
+            "cannot be used with",
+        ),
+    ] {
+        let args = [&["scrub", "--no-config"], args].concat();
+        let out = veil(&args, "a@x.io\n");
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+    }
+}

@@ -153,6 +153,7 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
                 let end = number_end(bytes, i);
                 let number = &doc[i..end];
                 if let Some(category) = value_hint(&stack).number_category(number)
+                    && scrubber.wants(category)
                     && let Some(placeholder) = scrubber.scrub_number(number, category)
                 {
                     out.push_str(&doc[copied..i]);

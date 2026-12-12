@@ -141,7 +141,9 @@ pub(crate) fn findings_for(scrubber: &mut Scrubber, text: &str, role: Role) -> V
     let mut findings = scrubber.detect(text);
     match role {
         Role::Key => findings.retain(|f| f.category != Category::Secret),
-        Role::Value(hint) => findings.extend(hint_findings(text, hint)),
+        Role::Value(hint) => {
+            findings.extend(hint_findings(text, hint.filter(|c| scrubber.wants(*c))));
+        }
     }
     findings.extend(scrubber.literal_findings(text));
     findings
