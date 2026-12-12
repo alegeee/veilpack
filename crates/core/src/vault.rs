@@ -11,7 +11,7 @@
 //! if that number was already handed out, is itself scrubbed to a fresh
 //! placeholder. Either way every `[LABEL_N]` in the output maps back exactly.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -186,6 +186,9 @@ pub(crate) struct Checkpoint {
 pub struct Vault {
     /// original value -> index into `placeholders`. Each secret is stored once.
     by_original: HashMap<Secret, usize>,
+    /// Same, for JSON numbers. Kept apart from strings because they come back
+    /// differently: `"[SECRET_1]"`, quotes included, becomes a bare `98765`.
+    by_number: HashMap<Secret, usize>,
     /// index -> placeholder text, e.g. `"[EMAIL_1]"`. Not sensitive.
     placeholders: Vec<String>,
     /// Last number handed out (or skipped), per placeholder LABEL, with the
@@ -237,6 +240,7 @@ impl Vault {
     /// Removed `Secret`s are dropped, which zeroes them.
     pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
         self.by_original.retain(|_, idx| *idx < checkpoint.len);
+        self.by_number.retain(|_, idx| *idx < checkpoint.len);
         self.placeholders.truncate(checkpoint.len);
         self.counters = checkpoint.counters;
         self.reserved = checkpoint.reserved;
@@ -248,6 +252,7 @@ impl Vault {
     /// Numbering restarts from `_1`.
     pub fn clear(&mut self) {
         self.by_original.clear();
+        self.by_number.clear();
         self.placeholders.clear();
         self.counters.clear();
         self.reserved.clear();
@@ -478,15 +483,25 @@ impl Vault {
                 originals: Vec::new(),
             });
         }
-        let (patterns, originals): (Vec<&str>, Vec<&str>) = self
-            .by_original
-            .iter()
-            .map(|(secret, &idx)| (self.placeholders[idx].as_str(), secret.0.as_str()))
-            .unzip();
+        let strings = self.by_original.iter().map(|(secret, &idx)| {
+            let placeholder = Cow::Borrowed(self.placeholders[idx].as_str());
+            (placeholder, secret.0.as_str())
+        });
+        // A number was written as `"[SECRET_1]"`: its quotes go away with it.
+        // Without quotes (an AI answer in prose) the bare token matches.
+        let numbers = self.by_number.iter().flat_map(|(secret, &idx)| {
+            let token = self.placeholders[idx].as_str();
+            let original = secret.0.as_str();
+            [
+                (Cow::Owned(format!("\"{token}\"")), original),
+                (Cow::Borrowed(token), original),
+            ]
+        });
+        let (patterns, originals): (Vec<Cow<'_, str>>, Vec<&str>) = strings.chain(numbers).unzip();
         // LeftmostLongest: at any position, prefer the longest placeholder.
         let matcher = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
-            .build(&patterns)?;
+            .build(patterns.iter().map(|p| p.as_bytes()))?;
         Ok(Rehydrator {
             matcher: Some(matcher),
             originals,
@@ -500,6 +515,30 @@ impl Vault {
         if let Some(&idx) = self.by_original.get(original) {
             return idx;
         }
+        let idx = self.new_placeholder(category);
+        // `to_owned()` allocates exactly `len` bytes and the string never grows
+        // afterwards, so no stale, un-zeroed copy is left behind by a realloc.
+        self.by_original.insert(Secret::new(original), idx);
+        idx
+    }
+
+    /// Placeholder for a JSON number, creating it if new; counts one
+    /// replacement. The caller writes it between quotes.
+    pub(crate) fn replace_number(&mut self, original: &str, category: Category) -> &str {
+        let idx = match self.by_number.get(original) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.new_placeholder(category);
+                self.by_number.insert(Secret::new(original), idx);
+                idx
+            }
+        };
+        *self.counts.entry(category).or_insert(0) += 1;
+        &self.placeholders[idx]
+    }
+
+    /// Hand out the next free placeholder of `category`.
+    fn new_placeholder(&mut self, category: Category) -> usize {
         let (_, counter) = self
             .counters
             .entry(category.label())
@@ -514,9 +553,6 @@ impl Vault {
         };
         let idx = self.placeholders.len();
         self.placeholders.push(placeholder);
-        // `to_owned()` allocates exactly `len` bytes and the string never grows
-        // afterwards, so no stale, un-zeroed copy is left behind by a realloc.
-        self.by_original.insert(Secret::new(original), idx);
         idx
     }
 }

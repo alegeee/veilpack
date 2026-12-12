@@ -74,17 +74,46 @@ impl fmt::Debug for ValueReport {
 #[derive(Default)]
 struct Recorder {
     index: HashMap<Secret, usize>,
+    /// JSON numbers have placeholders of their own (see `Vault`), so they
+    /// are reported apart from a string with the same text.
+    numbers: HashMap<Secret, usize>,
     values: Vec<ValueReport>,
 }
 
 impl Recorder {
     fn record(&mut self, original: &str, category: Category, placeholder: Option<&str>) {
-        if let Some(&i) = self.index.get(original) {
-            self.values[i].count += 1;
+        Self::add(
+            &mut self.index,
+            &mut self.values,
+            original,
+            category,
+            placeholder,
+        );
+    }
+
+    fn record_number(&mut self, original: &str, category: Category, placeholder: Option<&str>) {
+        Self::add(
+            &mut self.numbers,
+            &mut self.values,
+            original,
+            category,
+            placeholder,
+        );
+    }
+
+    fn add(
+        index: &mut HashMap<Secret, usize>,
+        values: &mut Vec<ValueReport>,
+        original: &str,
+        category: Category,
+        placeholder: Option<&str>,
+    ) {
+        if let Some(&i) = index.get(original) {
+            values[i].count += 1;
             return;
         }
-        self.index.insert(Secret::new(original), self.values.len());
-        self.values.push(ValueReport {
+        index.insert(Secret::new(original), values.len());
+        values.push(ValueReport {
             original: Zeroizing::new(original.to_owned()),
             category,
             placeholder: placeholder.map(str::to_owned),
@@ -379,6 +408,19 @@ impl Scrubber {
             }
         }
         Ok(out)
+    }
+
+    /// Replace one JSON number, unless it is on the ignore list or allowlist
+    /// (then `None`). The counterpart of `scrub_findings` for values that are
+    /// not text; the caller writes the placeholder between quotes.
+    pub(crate) fn scrub_number(&mut self, number: &str, category: Category) -> Option<String> {
+        let ignored = self.ignored.contains(number) || self.allowlist.allows(number);
+        let placeholder =
+            (!ignored).then(|| self.vault.replace_number(number, category).to_owned());
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_number(number, category, placeholder.as_deref());
+        }
+        placeholder
     }
 
     /// Run `job` (any formatter) and report the values found, then undo every

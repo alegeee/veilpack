@@ -58,13 +58,34 @@ const NATIONAL_ID_FIELDS: &[&str] = &[
     "idnr",
 ];
 
-/// What a field name tells us about its value.
-pub(crate) fn field_hint(name: &str) -> Option<Category> {
-    let normalized: String = name
-        .chars()
+/// Lowercase ASCII letters and digits only: `DB-Password` -> `dbpassword`.
+fn normalize(name: &str) -> String {
+    name.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
-        .collect();
+        .collect()
+}
+
+/// Whether a JSON NUMBER in this field is a secret, and from how many digits.
+/// Far stricter than `field_hint`: `"tokens": 512`, `"pass": 12` and
+/// `"secrets": 3` are counters, and nobody wants them hidden.
+pub(crate) fn secret_number_min_digits(name: &str) -> Option<usize> {
+    let name = normalize(name);
+    if ["password", "passwd", "passphrase", "pwd"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        Some(4)
+    } else if ["cvv", "cvv2", "cvc", "otp", "pincode"].contains(&name.as_str()) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// What a field name tells us about its value.
+pub(crate) fn field_hint(name: &str) -> Option<Category> {
+    let normalized = normalize(name);
     // Plurals: `api_keys`, `passwords`.
     let singular = normalized.strip_suffix('s').unwrap_or(&normalized);
     let any = |check: &dyn Fn(&str) -> bool| check(&normalized) || check(singular);

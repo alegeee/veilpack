@@ -9,16 +9,19 @@
 //!
 //! Keys are scrubbed only by strong detectors (email, IP, IBAN, CF, ...),
 //! never by generic `Secret` heuristics, so maps keyed by user/IP don't leak
-//! while ordinary keys stay readable. Non-string values (numbers, bools,
-//! null) are left untouched: turning a number into a string would change
-//! the document's schema.
+//! while ordinary keys stay readable.
+//!
+//! Bools, null and almost every number are left untouched. The exception is a
+//! number whose field name marks it as sensitive, such as a password: it
+//! becomes a quoted placeholder, the only valid JSON for it, and rehydrating
+//! gives the bare number back.
 
 use std::io::{BufRead, Write};
 
 use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
-use super::field::{Role, field_hint, findings_for};
+use super::field::{Role, field_hint, findings_for, hint_findings, secret_number_min_digits};
 use crate::detector::Category;
 use crate::error::Result;
 use crate::pipeline::Scrubber;
@@ -29,22 +32,63 @@ use crate::vault::Replacement;
 enum Scope {
     Object {
         expecting_key: bool,
-        hint: Option<Category>,
+        hint: Hint,
     },
     /// Elements of `"api_keys": [...]` inherit the hint of `api_keys`.
-    Array { hint: Option<Category> },
+    Array {
+        hint: Hint,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hint {
+    value: Option<Category>,
+    /// Digits from which a number in this field is a secret, if it can be one.
+    number_min_digits: Option<usize>,
+}
+
+impl Hint {
+    fn from_key(key: &str) -> Self {
+        Self {
+            value: field_hint(key),
+            number_min_digits: secret_number_min_digits(key),
+        }
+    }
+
+    /// Category to hide `number` under, or `None` to leave it alone.
+    fn number_category(&self, number: &str) -> Option<Category> {
+        let digits = number.bytes().filter(u8::is_ascii_digit).count();
+        if self.number_min_digits.is_some_and(|min| digits >= min) {
+            return Some(Category::Secret);
+        }
+        // Identity and VAT numbers: the checksum decides, as for strings.
+        // `Secret` proves nothing here (`"tokens": 512`).
+        let category = self.value.filter(|c| *c != Category::Secret)?;
+        hint_findings(number, Some(category))
+            .iter()
+            .any(|f| f.span == (0..number.len()))
+            .then_some(category)
+    }
 }
 
 /// Hint for a value appearing at the current position.
-fn value_hint(stack: &[Scope]) -> Option<Category> {
+fn value_hint(stack: &[Scope]) -> Hint {
     match stack.last() {
         Some(Scope::Object {
             expecting_key: false,
             hint,
         })
         | Some(Scope::Array { hint }) => *hint,
-        _ => None,
+        _ => Hint::default(),
     }
+}
+
+/// Index just past the number starting at `start`.
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|b| !matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+        .map_or(bytes.len(), |len| start + len)
 }
 
 /// Index just past the closing quote of the string starting at `open`.
@@ -87,10 +131,10 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
                         hint,
                     }) => {
                         // The hint comes from the ORIGINAL key, before any scrubbing.
-                        *hint = field_hint(&decode(quoted)?);
+                        *hint = Hint::from_key(&decode(quoted)?);
                         Role::Key
                     }
-                    _ => Role::Value(value_hint(&stack)),
+                    _ => Role::Value(value_hint(&stack).value),
                 };
                 if let Some((new, local)) = scrub_string(scrubber, quoted, role)? {
                     out.push_str(&doc[copied..i]);
@@ -105,9 +149,33 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
                 i = end;
                 continue;
             }
+            b'-' | b'0'..=b'9' => {
+                let end = number_end(bytes, i);
+                let number = &doc[i..end];
+                if let Some(category) = value_hint(&stack).number_category(number)
+                    && let Some(placeholder) = scrubber.scrub_number(number, category)
+                {
+                    out.push_str(&doc[copied..i]);
+                    out.push('"');
+                    let start = out.len();
+                    out.push_str(&placeholder);
+                    if scrubber.is_recording() {
+                        spans.push(Replacement {
+                            span: start..out.len(),
+                            category,
+                            placeholder,
+                            passthrough: false,
+                        });
+                    }
+                    out.push('"');
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
             b'{' => stack.push(Scope::Object {
                 expecting_key: true,
-                hint: None,
+                hint: Hint::default(),
             }),
             b'[' => {
                 let hint = value_hint(&stack);
@@ -128,7 +196,7 @@ pub fn scrub_json(scrubber: &mut Scrubber, doc: &str) -> Result<String> {
                 }) = stack.last_mut()
                 {
                     *expecting_key = true;
-                    *hint = None;
+                    *hint = Hint::default();
                 }
             }
             _ => {}
@@ -386,5 +454,119 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "{\"u\": \"[EMAIL_1]\"}\n\n   \t\n{\"u\": \"[EMAIL_1]\", \"ip\": \"[IP_1]\"}\r\n"
         );
+    }
+
+    // ----- numbers in sensitive fields -----
+
+    #[test]
+    fn sensitive_numbers_become_quoted_placeholders_and_come_back_bare() {
+        for (doc, expected) in [
+            (r#"{"password": 98765}"#, r#"{"password": "[SECRET_1]"}"#),
+            (
+                r#"{"db-Password":-98765,"a":1}"#,
+                r#"{"db-Password":"[SECRET_1]","a":1}"#,
+            ),
+            (r#"{"cvv": 1.10e5 }"#, r#"{"cvv": "[SECRET_1]" }"#),
+            (
+                r#"{"cvv":123,"otp":[9876,9876]}"#,
+                r#"{"cvv":"[SECRET_1]","otp":["[SECRET_2]","[SECRET_2]"]}"#,
+            ),
+            (
+                r#"{"a":{"vat":12345678903}}"#,
+                r#"{"a":{"vat":"[PARTITA_IVA_1]"}}"#,
+            ),
+        ] {
+            let (out, s) = run(doc);
+            assert_eq!(out, expected);
+            assert_eq!(s.vault().rehydrate(&out).unwrap(), doc);
+        }
+    }
+
+    #[test]
+    fn counters_and_other_numbers_are_untouched() {
+        let doc = r#"{"tokens":512,"token":51234,"pass":1234,"secrets":3456,"passwords":1234,
+            "password":12,"password":true,"password":null,"cvv":12,"vat":22,"auth":12345,
+            "user":{"id":98765},"password_length":12345}"#;
+        assert_eq!(run(doc).0, doc);
+    }
+
+    #[test]
+    fn a_number_and_the_same_text_as_a_string_stay_distinct() {
+        let doc = r#"{"a":{"password":98765},"b":{"password":"98765"},"c":{"password":98765}}"#;
+        let mut s = Scrubber::with_default_detectors().unwrap();
+        let (out, values) = s.commit(&[] as &[&str], |s| scrub_json(s, doc)).unwrap();
+        assert_eq!(
+            out,
+            r#"{"a":{"password":"[SECRET_1]"},"b":{"password":"[SECRET_2]"},"c":{"password":"[SECRET_1]"}}"#
+        );
+        assert_eq!(s.vault().rehydrate(&out).unwrap(), doc);
+        assert_eq!(s.vault().len(), 2);
+        assert_eq!(s.counts(), [(Category::Secret, 3)]);
+        let reported: Vec<_> = values
+            .iter()
+            .map(|v| (v.original.as_str(), v.placeholder.as_deref(), v.count))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("98765", Some("[SECRET_1]"), 2),
+                ("98765", Some("[SECRET_2]"), 1)
+            ]
+        );
+        // In prose the token may come without quotes.
+        assert_eq!(
+            s.vault().rehydrate("it was [SECRET_1].").unwrap(),
+            "it was 98765."
+        );
+    }
+
+    #[test]
+    fn numbers_honour_ignore_list_allowlist_and_rollback() {
+        let doc = r#"{"password":98765,"b":{"password":"98765"}}"#;
+        let mut s = Scrubber::with_default_detectors().unwrap();
+        let (out, values) = s.commit(&["98765"], |s| scrub_json(s, doc)).unwrap();
+        assert_eq!(out, doc);
+        assert!(values.iter().all(|v| v.placeholder.is_none()));
+
+        let (preview, _) = s.preview(&[] as &[&str], |s| scrub_json(s, doc)).unwrap();
+        assert!(s.vault().is_empty());
+        assert_eq!(s.vault().rehydrate(&preview).unwrap(), preview);
+        let (commit, _) = s.commit(&[] as &[&str], |s| scrub_json(s, doc)).unwrap();
+        assert_eq!(preview, commit);
+        s.clear_vault();
+        assert_eq!(s.vault().rehydrate(&commit).unwrap(), commit);
+
+        let config = crate::config::Config::from_toml("[allowlist]\nvalues = [\"98765\"]").unwrap();
+        let mut s = Scrubber::from_config(&config).unwrap();
+        assert_eq!(scrub_json(&mut s, doc).unwrap(), doc);
+    }
+
+    #[test]
+    fn number_spans_cover_the_placeholder_in_ndjson() {
+        let doc = "{\"password\":98765}\n{\"m\":\"a@x.io\",\"cvv\":123}\n";
+        let mut s = Scrubber::with_default_detectors().unwrap();
+        let mut out = Vec::new();
+        let spans = s
+            .recording_spans(|s| scrub_ndjson(s, Cursor::new(doc), &mut out))
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let texts: Vec<_> = spans.iter().map(|r| &out[r.span.clone()]).collect();
+        assert_eq!(texts, ["[SECRET_1]", "[EMAIL_1]", "[SECRET_2]"]);
+        assert_eq!(s.vault().rehydrate(&out).unwrap(), doc);
+    }
+
+    #[test]
+    fn scrubbing_the_output_again_keeps_numbers_reversible() {
+        use crate::pipeline::PlaceholderPolicy::{Escape, Passthrough};
+        let doc = r#"{"password":98765}"#;
+        for policy in [Escape, Passthrough] {
+            let mut s = Scrubber::with_default_detectors().unwrap();
+            s.set_placeholder_policy(policy);
+            let once = scrub_json(&mut s, doc).unwrap();
+            let twice = scrub_json(&mut s, &once).unwrap();
+            let back = s.vault().rehydrate(&twice).unwrap();
+            let expected = if policy == Escape { &once } else { doc };
+            assert_eq!(back, *expected, "{policy:?}");
+        }
     }
 }
