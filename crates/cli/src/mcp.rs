@@ -38,13 +38,14 @@ pub struct Guard<'a> {
     pub root: &'a Path,
 }
 
-pub fn run(shared: &Shared, hooks: bool) -> CliResult<()> {
+pub fn run(shared: &Shared, hooks: bool, report: Option<&Path>) -> CliResult<()> {
     let root = std::env::current_dir()?.canonicalize()?;
     // A panic message could quote the text being processed.
     std::panic::set_hook(Box::new(|_| eprintln!("veil mcp: internal error")));
 
     let mut stdin = io::stdin().lock();
     let mut line = Zeroizing::new(Vec::new());
+    let mut hook_calls = 0;
     loop {
         line.clear();
         // Waiting for input WITHOUT holding the lock (see `session`).
@@ -61,7 +62,15 @@ pub fn run(shared: &Shared, hooks: bool) -> CliResult<()> {
                     scrubber: &mut scrubber,
                     root: &root,
                 };
-                respond(&mut guard, &request, hooks)
+                let answer = respond(&mut guard, &request, hooks);
+                if let Some(path) = report
+                    && request["params"]["name"] == "hook"
+                {
+                    // After every call: the client may kill this process.
+                    hook_calls += 1;
+                    crate::guard::write_report(path, &scrubber, hook_calls).ok();
+                }
+                answer
             }
             Err(_) => Some(error(Value::Null, -32700, "invalid JSON")),
         };

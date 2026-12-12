@@ -3,6 +3,7 @@
 //! Data goes to stdout, messages go to stderr, so `veil scrub` composes with
 //! pipes: `cat prod.log | veil scrub | pbcopy`.
 
+mod guard;
 mod hooks;
 mod mcp;
 mod session;
@@ -37,6 +38,21 @@ enum Command {
     /// Serve an AI agent over MCP (stdin/stdout): it reads and edits the files
     /// of the current folder and sees placeholders only. The map stays in RAM.
     Mcp(McpArgs),
+    /// Start Claude Code so that it sees placeholders instead of secrets and
+    /// personal data: `veil guard claude`. No settings file is changed.
+    Guard(GuardArgs),
+}
+
+#[derive(Args)]
+struct GuardArgs {
+    #[command(flatten)]
+    rules: RulesArgs,
+    /// Test the protection with a made-up value, then exit.
+    #[arg(long)]
+    check: bool,
+    /// Claude Code and its own arguments, e.g. `claude --continue`.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args)]
@@ -47,6 +63,9 @@ struct McpArgs {
     /// is scrubbed too.
     #[arg(long)]
     hooks: bool,
+    /// Where to keep the counts for the report of `veil guard`.
+    #[arg(long, hide = true)]
+    report_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -162,6 +181,8 @@ enum Outcome {
     Done,
     Clean,
     Found,
+    /// The exit code of another program.
+    Exit(ExitCode),
 }
 
 fn run(cli: Cli) -> CliResult<Outcome> {
@@ -169,6 +190,7 @@ fn run(cli: Cli) -> CliResult<Outcome> {
         Command::Scrub(args) => (&args.common.rules, args.common.summary),
         Command::Session(args) => (&args.common.rules, args.common.summary),
         Command::Mcp(args) => (&args.rules, false),
+        Command::Guard(args) => (&args.rules, false),
     };
     let mut config = load_config(rules)?.unwrap_or_default();
     if rules.only.is_some() || rules.skip.is_some() {
@@ -179,7 +201,7 @@ fn run(cli: Cli) -> CliResult<Outcome> {
     }
     // An agent can't open `/Users/[USERNAME_1]/app`: names in paths stay,
     // unless the user chose the categories.
-    if matches!(cli.command, Command::Mcp(_))
+    if matches!(cli.command, Command::Mcp(_) | Command::Guard(_))
         && config.categories.only.is_none()
         && config.categories.skip.is_none()
     {
@@ -246,7 +268,12 @@ fn run(cli: Cli) -> CliResult<Outcome> {
         Command::Mcp(args) => {
             let shared = std::sync::Arc::new(std::sync::Mutex::new(scrubber));
             session::install_ctrlc_wipe(&shared)?;
-            mcp::run(&shared, args.hooks).map(|()| Outcome::Done)
+            mcp::run(&shared, args.hooks, args.report_file.as_deref()).map(|()| Outcome::Done)
+        }
+        // The config was loaded above: a mistake in it is reported here, not
+        // inside Claude Code.
+        Command::Guard(args) => {
+            guard::run(&args.rules, args.check, &args.command).map(Outcome::Exit)
         }
     }
 }
@@ -277,6 +304,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(Outcome::Done | Outcome::Clean) => ExitCode::SUCCESS,
         Ok(Outcome::Found) => ExitCode::from(1),
+        Ok(Outcome::Exit(code)) => code,
         Err(err) => {
             eprintln!("error: {err}");
             // `--check` keeps 1 for "found", so an error must be told apart.

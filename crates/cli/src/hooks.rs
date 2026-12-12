@@ -43,7 +43,7 @@ const OWN_TOOLS: [&str; 2] = ["mcp__veil__", "mcp__plugin_veil_veil__"];
 /// hook sees them: `@file`, the editor selection, and a file that changed after
 /// it was read. This variable turns that off. It must be set, or the real
 /// values would leak there.
-const NO_ATTACHMENTS: &str = "CLAUDE_CODE_DISABLE_ATTACHMENTS";
+pub const NO_ATTACHMENTS: &str = "CLAUDE_CODE_DISABLE_ATTACHMENTS";
 
 /// The JSON a hook must return. Never fails and never panics.
 pub fn answer(guard: &mut Guard, args: &Value) -> Value {
