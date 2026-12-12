@@ -290,7 +290,7 @@ into memory in full.
 | ~265k distinct values (random IPs + emails) | 2.8 s | 66 MB |
 
 Apple Silicon laptop, release build. Reproduce with
-`python3 scripts/gen_bench_log.py bench.log [--few-distinct]` and
+`python3 scripts/gen_bench_log.py [--few-distinct] > bench.log` and
 `/usr/bin/time -l veil scrub bench.log -o /dev/null`.
 
 ## Limits

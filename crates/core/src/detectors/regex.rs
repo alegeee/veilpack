@@ -236,11 +236,12 @@ mod tests {
     // 1
     #[test]
     fn url_credentials_redact_only_userinfo_and_ip_is_separate() {
-        let input = "postgres://admin:s3cr3t@10.0.0.5:5432/prod";
+        let login = fake("admin:", 8);
+        let input = format!("postgres://{login}@10.0.0.5:5432/prod");
         assert_eq!(
-            found(input),
+            found(&input),
             vec![
-                (Category::UrlCredentials, "admin:s3cr3t"),
+                (Category::UrlCredentials, login.as_str()),
                 (Category::IpAddress, "10.0.0.5")
             ]
         );
@@ -465,9 +466,10 @@ mod tests {
     #[test]
     fn end_to_end_log_scrub_and_rehydrate() {
         let stripe = fake(&format!("sk_{}_", "live"), 24);
+        let login = fake("svc:$$!", 8);
         let input = format!(
             "2026-11-28T10:20:30Z INFO login user=mario.rossi@azienda.it ip=93.184.216.34\n\
-             2026-11-28T10:20:31Z WARN db=postgres://svc:Pa$$w0rd!@10.1.2.3:5432/main\n\
+             2026-11-28T10:20:31Z WARN db=postgres://{login}@10.1.2.3:5432/main\n\
              2026-11-28T10:20:32Z DEBUG charge key={stripe} peer=2001:db8::42 città=Città\n\
              2026-11-28T10:20:33Z INFO retry user=mario.rossi@azienda.it\n"
         );
@@ -478,7 +480,7 @@ mod tests {
         for secret in [
             "mario.rossi@azienda.it",
             "93.184.216.34",
-            "Pa$$w0rd!",
+            &login["svc:".len()..],
             "10.1.2.3",
             &stripe,
             "2001:db8::42",
