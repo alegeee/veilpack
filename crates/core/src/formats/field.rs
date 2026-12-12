@@ -31,7 +31,20 @@ const SECRET_SUFFIXES: &[&str] = &[
     "idtoken",
 ];
 /// Names that only count as secret when they are the WHOLE field name.
-const SECRET_EXACT: &[&str] = &["pwd", "pass", "token", "auth", "authorization"];
+const SECRET_EXACT: &[&str] = &[
+    "pwd",
+    "pass",
+    "token",
+    "auth",
+    "authorization",
+    "cookie",
+    "setcookie",
+    "cvv",
+    "cvv2",
+    "cvc",
+    "otp",
+    "pincode",
+];
 /// Partita IVA field names (suffix). The value must also pass the checksum,
 /// so `vat_rate: "22"` is never flagged.
 const PIVA_SUFFIXES: &[&str] = &["partitaiva", "piva", "vat", "vatnumber", "vatno", "vatid"];

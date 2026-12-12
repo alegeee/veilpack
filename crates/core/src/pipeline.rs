@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 use crate::config::{Allowlist, Config, CustomDetector};
 use crate::detector::{Category, Detector, Finding};
 use crate::detectors::{
-    EntropyDetector, EuGdprDetector, NationalIdDetector, PathDetector, PiiDetector, RegexDetector,
+    ContextDetector, EntropyDetector, EuGdprDetector, NationalIdDetector, PathDetector,
+    PemDetector, PiiDetector, RegexDetector,
 };
 use crate::error::{Result, VeilError};
 use crate::vault::{Replacement, Secret, Vault, resolve_overlaps};
@@ -37,6 +38,8 @@ pub enum PlaceholderPolicy {
 fn default_detectors() -> Result<Vec<Box<dyn Detector>>> {
     Ok(vec![
         Box::new(RegexDetector::new()?),
+        Box::new(ContextDetector::new()?),
+        Box::new(PemDetector::new()),
         Box::new(EuGdprDetector::new()?),
         Box::new(NationalIdDetector::new()?),
         Box::new(PathDetector::new()?),
@@ -228,6 +231,12 @@ impl Scrubber {
             self.vault.rollback(checkpoint);
         }
         result
+    }
+
+    /// Whether a detector with this name is active. `Scrubber::new` callers
+    /// choose their own set, and formats must not add to it.
+    pub(crate) fn has_detector(&self, name: &str) -> bool {
+        self.detectors.iter().any(|d| d.name() == name)
     }
 
     /// Raw findings from every detector (overlaps included).
