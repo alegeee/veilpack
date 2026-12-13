@@ -198,12 +198,14 @@ fn stays_in_the_project_folder() {
     let dir = project();
     let mut s = Server::start(dir.path(), &[]);
     let target = outside.path().join("app.conf");
-    let mut paths = vec![target.to_str().unwrap().to_owned()];
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&target, dir.path().join("link.conf")).unwrap();
-        paths.push("link.conf".to_owned());
-    }
+    let paths = [
+        target.to_str().unwrap().to_owned(),
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dir.path().join("link.conf")).unwrap();
+            "link.conf".to_owned()
+        },
+    ];
     for path in paths {
         let err = s.tool("read_file", json!({"path": path})).unwrap_err();
         assert!(err.contains("outside"), "{err}");
