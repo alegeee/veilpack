@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+- `veil guard claude` starts Claude Code so that the model sees placeholders
+  instead of secrets and personal data, in files, command output and edits.
+  Messages that contain a sensitive value are stopped. No settings file
+  changes. `veil guard --check claude` tests the protection.
+  Needs Claude Code 2.1.295 or later, on macOS or Linux.
+- `veil mcp`: an MCP server on stdin/stdout with `read_file`, `edit_file` and
+  `status`, for other agents. The map stays in its memory.
+- `scripts/gen_bench_log.py` writes to stdout instead of a file argument.
+
 ## 0.7.0
 
 Breaking:

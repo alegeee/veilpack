@@ -109,7 +109,7 @@ The Linux builds are statically linked against musl: no glibc version
 requirement, so they also run on older distros and in Alpine containers.
 
 ```console
-$ V=v0.7.0 T=x86_64-unknown-linux-musl
+$ V=v0.8.0 T=x86_64-unknown-linux-musl
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
 $ sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -125,7 +125,7 @@ binaries are not notarized: if the archive was downloaded with a browser, run
 Requires Rust 1.88+.
 
 ```console
-$ cargo install --git https://github.com/alegeee/veilpack --tag v0.7.0 veil-cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.8.0 veil-cli
 ```
 
 or from a clone: `cargo install --path crates/cli`.
