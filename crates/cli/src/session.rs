@@ -28,7 +28,7 @@ pub type Shared = Arc<Mutex<Scrubber>>;
 
 /// Lock, recovering from poisoning: if a command panicked while holding the
 /// lock, we still want to be able to wipe the vault.
-fn lock(shared: &Shared) -> MutexGuard<'_, Scrubber> {
+pub fn lock(shared: &Shared) -> MutexGuard<'_, Scrubber> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

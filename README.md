@@ -109,7 +109,7 @@ The Linux builds are statically linked against musl: no glibc version
 requirement, so they also run on older distros and in Alpine containers.
 
 ```console
-$ V=v0.7.0 T=x86_64-unknown-linux-musl
+$ V=v0.8.0 T=x86_64-unknown-linux-musl
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/veil-$V-$T.tar.gz
 $ curl -LO https://github.com/alegeee/veilpack/releases/download/$V/SHA256SUMS.txt
 $ sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -125,7 +125,7 @@ binaries are not notarized: if the archive was downloaded with a browser, run
 Requires Rust 1.88+.
 
 ```console
-$ cargo install --git https://github.com/alegeee/veilpack --tag v0.7.0 veil-cli
+$ cargo install --git https://github.com/alegeee/veilpack --tag v0.8.0 veil-cli
 ```
 
 or from a clone: `cargo install --path crates/cli`.
@@ -216,6 +216,59 @@ remain available to `rehydrate`, and are reported in replacement spans with
 `passthrough: true`. Findings that overlap those tokens are discarded. The
 default is `Escape`, which keeps the behavior described above and used by the
 CLI.
+
+### Guard: protect Claude Code automatically
+
+```console
+$ veil guard claude
+```
+
+Claude Code starts as usual, but the model sees placeholders where your files
+have secrets and personal data:
+
+- **Files and commands.** What its tools read or print is scrubbed first, failed
+  commands and subagents included.
+- **Edits.** The real values are put back on disk. Writing a value to a file
+  that didn't have it asks you first.
+- **Your messages.** One that contains a sensitive value is stopped: a message
+  can't be changed, only blocked.
+- **Replies.** You see the real values on screen. The model and the saved
+  conversation keep the placeholders.
+
+The map lives in the RAM of a local process (`veil mcp`) and is wiped when the
+session ends, so a resumed conversation can't restore its old placeholders. No
+settings file is changed. `--config`, `--only` and `--skip` go before `claude`,
+its own options after. User names in paths stay in clear, or the paths would
+not work.
+
+Test it before you rely on it. The message has a made-up address and is
+stopped before it is sent:
+
+```console
+$ veil guard --check claude
+veil guard: OK, the hooks stopped a message with a made-up address
+```
+
+It needs Claude Code 2.1.295 or later, on macOS or Linux. In the VS Code
+extension, set `claudeCode.claudeProcessWrapper` to the path of an executable
+script with these two lines:
+
+```sh
+#!/bin/sh
+exec /path/to/veil guard "$@"
+```
+
+**It prevents accidents, it is not a sandbox.** It does not stop an agent that
+encodes a file before printing it. These are not checked: images, PDFs,
+`CLAUDE.md` files, and the errors of other MCP servers. If `veil` crashes while
+a tool runs, that one result reaches the model unscrubbed.
+
+### MCP server for other agents
+
+`veil mcp` works with any MCP client that starts local servers. It offers
+`read_file`, `edit_file` and `status`, only for the folder it starts in. Only
+what goes through these tools is protected: turn off the agent's own file
+tools, or it can still read the files directly.
 
 ### Summary line
 
